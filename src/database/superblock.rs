@@ -1,72 +1,99 @@
 //! Superblock and freelist snapshot helpers for the page store.
 
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
-/// Magic number identifying a superblock ("SUPR" in ASCII).
-pub const SUPERBLOCK_MAGIC: u32 = 0x53555052;
+/// Magic number identifying a superblock. Stored little-endian, so the first
+/// four bytes of `data.db` read "SUPR".
+pub const SUPERBLOCK_MAGIC: u32 = u32::from_le_bytes(*b"SUPR");
 /// Current on-disk format version. Bumped on breaking layout changes.
 pub const SUPERBLOCK_VERSION: u32 = 2;
 const SUPERBLOCK_SIZE: usize = std::mem::size_of::<Superblock>();
 
-/// Magic number for a freelist snapshot file ("FLS1" in little-endian).
-pub const FREELIST_SNAPSHOT_MAGIC: u32 = 0x314C5346;
-/// Version of the freelist snapshot format.
-pub const FREELIST_SNAPSHOT_VERSION: u16 = 1;
+/// Magic number for a freelist snapshot file. Stored little-endian, so the
+/// first four bytes of `freelist.snapshot` read "FLS1".
+pub const FREELIST_SNAPSHOT_MAGIC: u32 = u32::from_le_bytes(*b"FLS1");
+/// Version of the freelist snapshot format. Version 2 added the CRC-32C.
+pub const FREELIST_SNAPSHOT_VERSION: u16 = 2;
 /// Size in bytes of a [`FreeListSnapshotHeader`].
 pub const FREELIST_SNAPSHOT_HEADER_SIZE: usize = std::mem::size_of::<FreeListSnapshotHeader>();
+/// Byte offset of the `crc` field in the snapshot header. The checksum covers
+/// the header bytes before it plus every page-id byte after the header.
+const SNAPSHOT_CRC_OFFSET: usize = std::mem::offset_of!(FreeListSnapshotHeader, crc);
+// The offset is part of the on-disk format; fail the build if a layout change moves it.
+const _: () = assert!(SNAPSHOT_CRC_OFFSET == 20);
 
-/// Writes the current freelist to a snapshot file.
-///
-/// TODO: implement as a linked list of pages — after a long operation the freed pages may not
-/// fit in a single page.
-pub fn write_freepages_snapshot(
-    path: &Path,
-    version: u16,
-    next_pid: u64,
-    ids: &[u64],
-) -> Result<(), std::io::Error> {
+/// Computes the snapshot checksum over the header prefix and the page-id bytes.
+fn snapshot_crc(header_prefix: &[u8], id_bytes: &[u8]) -> u32 {
+    crc32c::crc32c_append(crc32c::crc32c(header_prefix), id_bytes)
+}
+
+/// Writes the freelist snapshot: a header followed by `ids` as little-endian
+/// `u64`s, protected by a CRC-32C.
+/// The snapshot is a hint for a fast open after a clean shutdown, not a
+/// durable record: a missing, torn, or stale snapshot is detected on open and
+/// the freelist is rebuilt from the trees instead.
+pub fn write_freepages_snapshot(path: &Path, next_pid: u64, ids: &[u64]) -> io::Result<()> {
+    let count = u32::try_from(ids.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "freelist too large for snapshot",
+        )
+    })?;
+    let mut hdr = FreeListSnapshotHeader {
+        magic: FREELIST_SNAPSHOT_MAGIC,
+        version: FREELIST_SNAPSHOT_VERSION,
+        _pad: 0,
+        next_page_id: next_pid,
+        count,
+        crc: 0,
+    };
+    let mut id_bytes = Vec::with_capacity(ids.len() * 8);
+    for &pid in ids {
+        id_bytes.extend_from_slice(&pid.to_le_bytes());
+    }
+    hdr.crc = snapshot_crc(&hdr.as_bytes()[..SNAPSHOT_CRC_OFFSET], &id_bytes);
+
+    let mut buf = Vec::with_capacity(FREELIST_SNAPSHOT_HEADER_SIZE + id_bytes.len());
+    buf.extend_from_slice(hdr.as_bytes());
+    buf.extend_from_slice(&id_bytes);
     let mut f = std::fs::OpenOptions::new()
-        .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(path)?;
-    let hdr = FreeListSnapshotHeader {
-        magic: FREELIST_SNAPSHOT_MAGIC,
-        version,
-        _pad: 0,
-        next_page_id: next_pid,
-        count: ids.len() as u32,
-        _pad2: 0,
-    };
-    f.write_all(hdr.as_bytes())?;
-    for &pid in ids {
-        f.write_all(&pid.to_le_bytes())?;
-    }
-    Ok(())
+    f.write_all(&buf)
 }
 
-/// Reads a freelist snapshot and returns `(next_page_id, freed_page_ids)`.
-pub fn read_freepages_snapshot(
-    path: &Path,
-    offset: u64,
-) -> Result<(u64, Vec<u64>), std::io::Error> {
-    let f = std::fs::OpenOptions::new().read(true).open(path)?;
-    let mut buf = [0u8; FREELIST_SNAPSHOT_HEADER_SIZE];
-    f.read_exact_at(&mut buf, offset)?;
-    let hdr = FreeListSnapshotHeader::from_bytes(&buf)?;
-    hdr.validate()?;
-    let mut ids = vec![0u64; hdr.count as usize];
-    let mut pos = offset + FREELIST_SNAPSHOT_HEADER_SIZE as u64;
-    for slot in &mut ids {
-        let mut b = [0u8; 8];
-        f.read_exact_at(&mut b, pos)?;
-        pos += 8;
-        *slot = u64::from_le_bytes(b);
+/// Reads and verifies a freelist snapshot, returning
+/// `(next_page_id, freed_page_ids)`.
+///
+/// Fails with [`io::ErrorKind::InvalidData`] unless the magic and version
+/// match, the file length is exactly the header plus `count` page ids, and the
+/// CRC-32C matches.
+pub fn read_freepages_snapshot(path: &Path) -> io::Result<(u64, Vec<u64>)> {
+    let bytes = std::fs::read(path)?;
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+    if bytes.len() < FREELIST_SNAPSHOT_HEADER_SIZE {
+        return Err(invalid("freelist snapshot shorter than its header"));
     }
+    let (hdr_bytes, id_bytes) = bytes.split_at(FREELIST_SNAPSHOT_HEADER_SIZE);
+    let hdr =
+        FreeListSnapshotHeader::from_bytes(hdr_bytes.try_into().expect("split at header size"))?;
+    hdr.validate()?;
+    if id_bytes.len() as u64 != u64::from(hdr.count) * 8 {
+        return Err(invalid(
+            "freelist snapshot length does not match its page count",
+        ));
+    }
+    if snapshot_crc(&hdr_bytes[..SNAPSHOT_CRC_OFFSET], id_bytes) != hdr.crc {
+        return Err(invalid("freelist snapshot checksum mismatch"));
+    }
+    let ids = id_bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("chunk of 8")))
+        .collect();
     Ok((hdr.next_page_id, ids))
 }
 
@@ -104,12 +131,14 @@ pub struct FreeListSnapshotHeader {
     pub next_page_id: u64,
     /// Number of freed page IDs recorded in this snapshot.
     pub count: u32,
-    pub _pad2: u32,
+    /// CRC-32C over the header bytes before this field and all page-id bytes.
+    pub crc: u32,
 }
 
 /// Byte offset where the `crc32c` field begins in the superblock.
-/// All bytes before this offset are covered by the checksum.
-const CRC_OFFSET: usize = 40; // magic(4) + version(4) + gen_id(8) + page_size(8) + next_page_id(8) + freelist_head(8)
+const SUPERBLOCK_CRC_OFFSET: usize = std::mem::offset_of!(Superblock, crc32c);
+// The offset is part of the on-disk format; fail the build if a layout change moves it.
+const _: () = assert!(SUPERBLOCK_CRC_OFFSET == 40);
 
 impl Superblock {
     /// Interprets a fixed-size buffer as a [`Superblock`] reference.
@@ -124,7 +153,7 @@ impl Superblock {
     /// checksum slot.
     pub fn compute_crc(&self) -> u32 {
         let bytes = self.as_bytes();
-        crc32c::crc32c(&bytes[..CRC_OFFSET])
+        crc32c::crc32c(&bytes[..SUPERBLOCK_CRC_OFFSET])
     }
 
     /// Returns a copy of this superblock with the `crc32c` field set to the

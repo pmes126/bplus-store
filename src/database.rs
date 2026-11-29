@@ -20,8 +20,8 @@ use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
 use crate::database::metadata::Metadata;
 use crate::database::superblock::{
-    FREELIST_SNAPSHOT_VERSION, SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, Superblock,
-    read_freepages_snapshot, write_freepages_snapshot,
+    SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, Superblock, read_freepages_snapshot,
+    write_freepages_snapshot,
 };
 use crate::keyfmt::KeyFormat;
 use crate::layout::PAGE_SIZE;
@@ -53,6 +53,8 @@ pub enum DatabaseError {
     VersionMismatch(String),
     #[error("database is locked by another process")]
     Locked,
+    #[error("database corruption: {0}")]
+    Corruption(String),
 }
 
 /// Page 0 is reserved for the superblock.
@@ -211,20 +213,64 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     }
 
     /// Writes the current freelist and next-page-id to a snapshot file.
-    ///
     /// Called during graceful shutdown so that freed pages are restored on
-    /// the next open, preventing page-id exhaustion after many deletes.
+    /// the next open.
     pub fn checkpoint_freelist(&self) -> Result<(), DatabaseError> {
         let freelist_path = self.base_path.join("freelist.snapshot");
         let freed = self.meta_storage.as_ref().get_freelist();
         let next_pid = self.meta_storage.as_ref().get_next_page_id();
-        write_freepages_snapshot(&freelist_path, FREELIST_SNAPSHOT_VERSION, next_pid, &freed)?;
+        write_freepages_snapshot(&freelist_path, next_pid, &freed)?;
         Ok(())
     }
 
     /// Returns the on-disk format version read from the superblock.
     pub fn format_version(&self) -> u32 {
         self.format_version
+    }
+
+    /// Returns the allocator's `(high-water mark, freelist)`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn allocator_state(&self) -> (u64, Vec<u64>) {
+        (
+            self.meta_storage.get_next_page_id(),
+            self.meta_storage.get_freelist(),
+        )
+    }
+
+    /// Returns the committed root page of the tree named `name`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn committed_root(&self, name: &str) -> u64 {
+        let cat = self.catalog.read().unwrap();
+        let meta = cat
+            .metas
+            .values()
+            .find(|m| m.name == name)
+            .expect("tree exists");
+        MetadataManager::read_active_meta(self.meta_storage.as_ref(), meta.meta_a, meta.meta_b)
+            .expect("readable metadata")
+            .root_node_id
+    }
+
+    /// Returns every page a tree in the catalog uses: its two metadata pages
+    /// and the nodes reachable from its committed root. Computed independently
+    /// of the allocator; for testing only.
+    #[cfg(test)]
+    pub(crate) fn live_pages(&self) -> std::collections::HashSet<u64> {
+        let cat = self.catalog.read().unwrap();
+        let mut live = std::collections::HashSet::new();
+        for meta in cat.metas.values() {
+            live.insert(meta.meta_a);
+            live.insert(meta.meta_b);
+            let root = MetadataManager::read_active_meta(
+                self.meta_storage.as_ref(),
+                meta.meta_a,
+                meta.meta_b,
+            )
+            .expect("readable metadata")
+            .root_node_id;
+            live.extend(collect_tree_pages(self.node_storage.as_ref(), root).unwrap());
+        }
+        live
     }
 
     // -----------------------------------------------------------------
@@ -460,18 +506,15 @@ where
         (catalog, manifest)
     };
 
-    // Restore freelist from snapshot if present.
-    let freelist_path = base.join("freelist.snapshot");
-    if freelist_path.exists() {
-        match read_freepages_snapshot(&freelist_path, 0) {
-            Ok((next_pid, freed_ids)) => {
-                storage.as_ref().set_next_page_id(next_pid)?;
-                storage.as_ref().set_freelist(freed_ids)?;
-            }
-            Err(e) => {
-                eprintln!("warning: failed to read freelist snapshot: {e}");
-            }
-        }
+    if !is_fresh {
+        recover_page_allocator(
+            storage.as_ref(),
+            node_storage.as_ref(),
+            &catalog,
+            &data_path,
+            &base.join("freelist.snapshot"),
+            base,
+        )?;
     }
 
     Ok(Database {
@@ -484,6 +527,235 @@ where
         base_path: base.to_path_buf(),
         _lock_file: lock_file,
     })
+}
+
+/// Restores the page allocator (high-water mark and freelist) on open.
+///
+/// Allocator state is persisted only as `freelist.snapshot`, written on a
+/// clean close. On open:
+///
+/// 1. The high-water mark is never below the end of the data file. Commits
+///    flush node pages before writing metadata, so every page that durable
+///    metadata references lies within the file.
+/// 2. If a snapshot exists and passes verification (checksum in
+///    [`read_freepages_snapshot`], page-id checks in [`check_snapshot_ids`]),
+///    its freelist is used.
+/// 3. Otherwise the freelist is rebuilt by walking every tree from its
+///    committed root ([`rebuild_freelist`]). If a tree cannot be walked, the
+///    open fails with [`DatabaseError::Corruption`].
+/// 4. The snapshot is deleted, and the deletion made durable, before any page
+///    is allocated. A snapshot can then only exist if the previous session
+///    closed cleanly, so a stale one can never be loaded after a crash.
+fn recover_page_allocator<S: PageStorage + Send + Sync + 'static>(
+    storage: &S,
+    node_storage: &PagedNodeStorage<S>,
+    catalog: &Catalog,
+    data_path: &Path,
+    snapshot_path: &Path,
+    base: &Path,
+) -> Result<(), DatabaseError> {
+    let first_allocatable = storage.get_next_page_id();
+    let file_pages = data_file_pages(data_path)?;
+
+    let snapshot = if snapshot_path.exists() {
+        match read_freepages_snapshot(snapshot_path) {
+            Ok((next_pid, ids)) => {
+                let high_water = file_pages.max(next_pid).max(first_allocatable);
+                match check_snapshot_ids(&ids, first_allocatable, high_water, catalog) {
+                    Ok(()) => Some((high_water, ids)),
+                    Err(reason) => {
+                        eprintln!("warning: ignoring freelist snapshot: {reason}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: ignoring freelist snapshot: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (high_water, freelist) = match snapshot {
+        Some(restored) => restored,
+        None => {
+            let high_water = file_pages.max(first_allocatable);
+            let freelist = rebuild_freelist(node_storage, catalog, first_allocatable, high_water)
+                .map_err(|reason| {
+                DatabaseError::Corruption(format!("rebuilding the freelist: {reason}"))
+            })?;
+            (high_water, freelist)
+        }
+    };
+
+    if snapshot_path.exists() {
+        std::fs::remove_file(snapshot_path)?;
+        File::open(base)?.sync_all()?;
+    }
+
+    storage.set_next_page_id(high_water)?;
+    storage.set_freelist(freelist)?;
+    Ok(())
+}
+
+/// Checks the page ids of a checksum-verified snapshot against the database.
+///
+/// The checksum proves the file is intact, not that its contents are right,
+/// so a snapshot is rejected outright if any id is reserved, beyond the
+/// high-water mark, duplicated (two allocations would get the same page), or a
+/// tree's metadata page (never free).
+fn check_snapshot_ids(
+    ids: &[u64],
+    first_allocatable: u64,
+    high_water: u64,
+    catalog: &Catalog,
+) -> Result<(), String> {
+    let mut listed_free = PageBitmap::new(first_allocatable, high_water);
+    for &id in ids {
+        if id < first_allocatable {
+            return Err(format!("page {id} is reserved"));
+        }
+        if id >= high_water {
+            return Err(format!(
+                "page {id} is beyond the high-water mark {high_water}"
+            ));
+        }
+        if !listed_free.insert(id) {
+            return Err(format!("page {id} is listed twice"));
+        }
+    }
+    for meta in catalog.metas.values() {
+        for page in [meta.meta_a, meta.meta_b] {
+            if listed_free.contains(page) {
+                return Err(format!("page {page} is metadata for tree {}", meta.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rebuilds the freelist from the trees: every page in
+/// `first_allocatable..high_water` that is neither a tree's metadata page nor
+/// reachable from a tree's committed root is free.
+///
+/// Uses each tree's root as reconciled from its active metadata slot.
+/// Fails if a walk reads a node it cannot decode, or finds a page id
+/// outside the valid range or already claimed by another node or metadata page.
+fn rebuild_freelist<S: PageStorage + Send + Sync + 'static>(
+    node_storage: &PagedNodeStorage<S>,
+    catalog: &Catalog,
+    first_allocatable: u64,
+    high_water: u64,
+) -> Result<Vec<u64>, String> {
+    let in_range = |id: u64| (first_allocatable..high_water).contains(&id);
+    let mut live = PageBitmap::new(first_allocatable, high_water);
+
+    for meta in catalog.metas.values() {
+        for page in [meta.meta_a, meta.meta_b] {
+            if !in_range(page) {
+                return Err(format!(
+                    "metadata page {page} of tree {} out of range",
+                    meta.name
+                ));
+            }
+            if !live.insert(page) {
+                return Err(format!(
+                    "metadata page {page} of tree {} is already in use",
+                    meta.name
+                ));
+            }
+        }
+
+        let mut stack = vec![meta.root_id];
+        while let Some(node_id) = stack.pop() {
+            if !in_range(node_id) {
+                return Err(format!("node {node_id} of tree {} out of range", meta.name));
+            }
+            if !live.insert(node_id) {
+                return Err(format!(
+                    "node {node_id} of tree {} reached twice",
+                    meta.name
+                ));
+            }
+            let node = node_storage
+                .read_node_view(node_id)
+                .map_err(|e| format!("reading node {node_id} of tree {}: {e}", meta.name))?
+                .ok_or_else(|| format!("node {node_id} of tree {} not found", meta.name))?;
+            if node.is_internal() {
+                let n = node
+                    .children_len()
+                    .map_err(|e| format!("node {node_id} of tree {}: {e}", meta.name))?;
+                for i in 0..n {
+                    let child = node
+                        .child_ptr_at(i)
+                        .map_err(|e| format!("node {node_id} of tree {}: {e}", meta.name))?;
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
+    Ok(live.unset_ids().collect())
+}
+
+/// A set of page ids over the contiguous range `base..end`, one bit per page.
+struct PageBitmap {
+    base: u64,       // first page id in the range (inclusive)
+    end: u64,        // first page id outside the range (exclusive)
+    words: Vec<u64>, // one bit per page id in the range, 64 page ids per word
+}
+
+impl PageBitmap {
+    fn new(base: u64, end: u64) -> Self {
+        let len = end.saturating_sub(base);
+        Self {
+            base,
+            end,
+            words: vec![0; len.div_ceil(64) as usize],
+        }
+    }
+
+    /// Returns the word index and bit mask for an in-range id.
+    fn slot(&self, id: u64) -> (usize, u64) {
+        debug_assert!((self.base..self.end).contains(&id));
+        let offset = id - self.base;
+        ((offset / 64) as usize, 1u64 << (offset % 64))
+    }
+
+    /// Marks `id`, returning `false` if it was already marked. `id` must be in
+    /// range.
+    fn insert(&mut self, id: u64) -> bool {
+        let (word, mask) = self.slot(id);
+        let was_set = self.words[word] & mask != 0;
+        self.words[word] |= mask;
+        !was_set
+    }
+
+    /// Returns whether `id` is marked; ids outside the range are not.
+    fn contains(&self, id: u64) -> bool {
+        if !(self.base..self.end).contains(&id) {
+            return false;
+        }
+        let (word, mask) = self.slot(id);
+        self.words[word] & mask != 0
+    }
+
+    /// Iterates over the ids in range that are not marked, in ascending order.
+    fn unset_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.base..self.end).filter(|&id| !self.contains(id))
+    }
+}
+
+/// Returns the number of pages spanned by the data file, rounding a partial
+/// trailing page up. A missing file counts as zero pages.
+fn data_file_pages(data_path: &Path) -> Result<u64, DatabaseError> {
+    match std::fs::metadata(data_path) {
+        Ok(m) => Ok(m.len().div_ceil(PAGE_SIZE as u64)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(DatabaseError::Io(e)),
+    }
 }
 
 /// Replays all manifest records into a fresh catalog.
@@ -533,4 +805,34 @@ fn collect_tree_pages<S: PageStorage + Send + Sync + 'static>(
     }
 
     Ok(pages)
+}
+
+#[cfg(test)]
+mod page_bitmap_tests {
+    use super::PageBitmap;
+
+    #[test]
+    fn insert_contains_and_unset_across_word_boundaries() {
+        // 16..200 spans several 64-bit words with a partial last word.
+        let mut b = PageBitmap::new(16, 200);
+        for id in [16, 79, 80, 143, 199] {
+            assert!(b.insert(id), "first insert of {id} is new");
+            assert!(!b.insert(id), "second insert of {id} is a duplicate");
+            assert!(b.contains(id));
+        }
+        assert!(!b.contains(17));
+        assert!(!b.contains(15), "below the range is never contained");
+        assert!(!b.contains(200), "the end is exclusive");
+
+        let unset: Vec<u64> = b.unset_ids().collect();
+        assert_eq!(unset.len(), 184 - 5);
+        assert!(!unset.contains(&79) && unset.contains(&78) && unset.contains(&198));
+    }
+
+    #[test]
+    fn empty_range() {
+        let b = PageBitmap::new(16, 16);
+        assert_eq!(b.unset_ids().count(), 0);
+        assert!(!b.contains(16));
+    }
 }

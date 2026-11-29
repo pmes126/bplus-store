@@ -27,6 +27,9 @@ type InnerTree = SharedBPlusTree<PagedNodeStorage<FilePageStorage>, FilePageStor
 /// independently owned and can be freely sent across threads.
 pub struct Db {
     database: Arc<Database<FilePageStorage>>,
+    /// Whether dropping this handle writes the freelist snapshot. Always true
+    /// outside tests; [`Db::simulate_crash`] clears it.
+    checkpoint_on_drop: bool,
 }
 
 impl Db {
@@ -39,6 +42,7 @@ impl Db {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Self {
             database: Arc::new(db),
+            checkpoint_on_drop: true,
         })
     }
 
@@ -149,10 +153,24 @@ impl Db {
             .checkpoint_freelist()
             .map_err(|e| ApiError::Internal(e.to_string()))
     }
+
+    /// Drops the handle the way a crash would: no freelist checkpoint and no
+    /// other shutdown work. Committed data is already durable; only state that
+    /// a clean close would persist is lost. Releases the database lock once
+    /// the last [`Tree`] handle is also dropped, so tests can reopen the same
+    /// directory in-process.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn simulate_crash(mut self) {
+        self.checkpoint_on_drop = false;
+    }
 }
 
 impl Drop for Db {
     fn drop(&mut self) {
+        if !self.checkpoint_on_drop {
+            return;
+        }
         // Best-effort freelist checkpoint; nothing useful to do with the error
         // since Drop can't propagate it. Use `Db::close()` for error handling.
         if let Err(e) = self.database.checkpoint_freelist() {
