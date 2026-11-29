@@ -71,7 +71,7 @@ impl ManifestReader {
         record_bytes.extend_from_slice(&tag);
         record_bytes.extend_from_slice(&len_buf);
         record_bytes.extend_from_slice(&payload);
-        let computed_crc = crc32fast::hash(&record_bytes);
+        let computed_crc = crc32c::crc32c(&record_bytes);
 
         if stored_crc != computed_crc {
             return Err(io::Error::new(

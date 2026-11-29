@@ -42,7 +42,7 @@ impl ManifestWriter {
 
         let mut buf = Vec::new();
         rec.encode(&mut buf)?;
-        let crc = crc32fast::hash(&buf);
+        let crc = crc32c::crc32c(&buf);
         self.file.write_all(&buf)?;
         self.file.write_all(&crc.to_le_bytes())?;
         self.file.flush()?;
