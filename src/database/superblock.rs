@@ -8,15 +8,15 @@ use zerocopy::{AsBytes, FromBytes, FromZeroes};
 /// Magic number identifying a superblock ("SUPR" in ASCII).
 pub const SUPERBLOCK_MAGIC: u32 = 0x53555052;
 /// Current on-disk format version. Bumped on breaking layout changes.
-pub const SUPERBLOCK_VERSION: u32 = 1;
+pub const SUPERBLOCK_VERSION: u32 = 2;
 const SUPERBLOCK_SIZE: usize = std::mem::size_of::<Superblock>();
 
 /// Magic number for a freelist snapshot file ("FLS1" in little-endian).
 pub const FREELIST_SNAPSHOT_MAGIC: u32 = 0x314C5346;
 /// Version of the freelist snapshot format.
 pub const FREELIST_SNAPSHOT_VERSION: u16 = 1;
-/// Size in bytes of a [`FreeListSnaphotHeader`].
-pub const FREELIST_SNAPSHOT_HEADER_SIZE: usize = std::mem::size_of::<FreeListSnaphotHeader>();
+/// Size in bytes of a [`FreeListSnapshotHeader`].
+pub const FREELIST_SNAPSHOT_HEADER_SIZE: usize = std::mem::size_of::<FreeListSnapshotHeader>();
 
 /// Writes the current freelist to a snapshot file.
 ///
@@ -34,7 +34,7 @@ pub fn write_freepages_snapshot(
         .create(true)
         .truncate(true)
         .open(path)?;
-    let hdr = FreeListSnaphotHeader {
+    let hdr = FreeListSnapshotHeader {
         magic: FREELIST_SNAPSHOT_MAGIC,
         version,
         _pad: 0,
@@ -57,7 +57,7 @@ pub fn read_freepages_snapshot(
     let f = std::fs::OpenOptions::new().read(true).open(path)?;
     let mut buf = [0u8; FREELIST_SNAPSHOT_HEADER_SIZE];
     f.read_exact_at(&mut buf, offset)?;
-    let hdr = FreeListSnaphotHeader::from_bytes(&buf)?;
+    let hdr = FreeListSnapshotHeader::from_bytes(&buf)?;
     hdr.validate()?;
     let mut ids = vec![0u64; hdr.count as usize];
     let mut pos = offset + FREELIST_SNAPSHOT_HEADER_SIZE as u64;
@@ -94,7 +94,7 @@ pub struct Superblock {
 /// Header of a freelist snapshot page.
 #[repr(C)]
 #[derive(AsBytes, FromBytes, FromZeroes, Debug, Clone, Copy)]
-pub struct FreeListSnaphotHeader {
+pub struct FreeListSnapshotHeader {
     /// Magic number ("FLS1").
     pub magic: u32,
     /// Snapshot format version.
@@ -124,7 +124,7 @@ impl Superblock {
     /// checksum slot.
     pub fn compute_crc(&self) -> u32 {
         let bytes = self.as_bytes();
-        crc32fast::hash(&bytes[..CRC_OFFSET])
+        crc32c::crc32c(&bytes[..CRC_OFFSET])
     }
 
     /// Returns a copy of this superblock with the `crc32c` field set to the
@@ -145,7 +145,7 @@ impl Superblock {
         if self.version != SUPERBLOCK_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Unsupported manifest version",
+                "Unsupported superblock version",
             ));
         }
         let expected = self.compute_crc();
@@ -162,12 +162,12 @@ impl Superblock {
     }
 }
 
-impl FreeListSnaphotHeader {
-    /// Interprets a fixed-size buffer as a [`FreeListSnaphotHeader`] reference.
+impl FreeListSnapshotHeader {
+    /// Interprets a fixed-size buffer as a [`FreeListSnapshotHeader`] reference.
     pub fn from_bytes(buf: &[u8; FREELIST_SNAPSHOT_HEADER_SIZE]) -> Result<&Self, std::io::Error> {
-        FreeListSnaphotHeader::ref_from(buf).ok_or(io::Error::new(
+        FreeListSnapshotHeader::ref_from(buf).ok_or(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Failed to decode FreeListSnaphotHeader",
+            "Failed to decode FreeListSnapshotHeader",
         ))
     }
 
@@ -182,7 +182,7 @@ impl FreeListSnaphotHeader {
         if self.version != FREELIST_SNAPSHOT_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Unsupported manifest version",
+                "Unsupported freelist snapshot version",
             ));
         }
         Ok(())

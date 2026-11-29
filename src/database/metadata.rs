@@ -29,7 +29,7 @@ pub struct Metadata {
     pub order: u64,
     /// Approximate number of key-value entries in the tree.
     pub size: u64,
-    /// CRC32 checksum covering all fields except this one.
+    /// CRC-32C checksum covering all fields except this one.
     pub checksum: u64,
 }
 
@@ -86,12 +86,9 @@ impl MetadataPage {
     }
 }
 
-/// Computes the CRC32 checksum of a [`MetadataPage`], excluding the checksum field itself.
+/// Computes the CRC-32C checksum of a [`MetadataPage`], excluding the checksum field itself.
 pub fn calculate_checksum(meta: &MetadataPage) -> u64 {
-    use crc32fast::Hasher;
     let bytes = meta.data.as_bytes();
     let without_checksum = &bytes[..bytes.len() - (std::mem::size_of::<u64>())];
-    let mut hasher = Hasher::new();
-    hasher.update(without_checksum);
-    hasher.finalize() as u64
+    crc32c::crc32c(without_checksum) as u64
 }
