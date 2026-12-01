@@ -37,6 +37,9 @@ path to a stable 1.0.0.
   created before close can still be read; the lock is held until the last
   handle is dropped.
 - Superblock and snapshot version errors no longer say "manifest".
+- `cache_concurrent_read_write` no longer fails when a reader thread is scheduled after
+  the writer finishes, and now fails on a missing key or read error instead of
+  skipping them.
 
 ### Added
 - `ApiError::Closed`.

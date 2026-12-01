@@ -58,9 +58,6 @@ the nested-pin bug.
 - **Module cycles.** `storage`, `bplustree`, and `database` import from each other
   (`NodeId`/`NodeView` live in `bplustree`, `Metadata` in `database`). Move them to
   lower modules, as was done for `tree_spec`.
-- **Flaky test.** `cache_concurrent_read_write` asserts that every reader thread read at
-  least once, which depends on scheduling. Readers should finish one pass before
-  checking the stop flag.
 
 ## Path to 1.0
 
