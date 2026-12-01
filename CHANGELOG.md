@@ -9,13 +9,42 @@ Pre-1.0: minor versions may include breaking changes. See `ROADMAP.md` for the
 path to a stable 1.0.0.
 
 ## [Unreleased]
-### Added
-- Isolated `loom-model` crate: a loom model of the commit publish protocol,
-  exercising all concurrent-writer interleavings (currently on branch
-  `CASPtrPlusGeneration`, not yet in `main`).
-- `ROADMAP.md` documenting known limitations and the path to 1.0.
+### Changed
+- **Breaking on-disk format** (`SUPERBLOCK_VERSION` 1 → 2): 0.7.x databases are
+  rejected on open.
+  - Checksums use CRC-32C (`crc32c` crate) instead of CRC-32 (`crc32fast`), as
+    the documentation already stated.
+  - Magic numbers are stored so the files begin with `SUPR` and `FLS1`
+    (previously `RPUS` and `FSL1`).
+  - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
+- Checksum offsets are derived with `offset_of!` and pinned by compile-time
+  assertions.
+- `TreeId`, `KeyEncodingId`, and `KeyLimits` moved to an internal `tree_spec`
+  module so lower layers no longer import from `api`. Public paths are
+  unchanged.
 
-## [0.7.2] - 2026-11-1
+### Fixed
+- **Page reuse after an unclean shutdown.** The allocator restarted from page 16
+  or from a stale freelist snapshot and could overwrite live pages. On open the
+  high-water mark is now at least the data file length; the snapshot is used
+  only if it verifies and is deleted once read; otherwise the freelist is
+  rebuilt by walking every tree. A tree that cannot be walked fails the open
+  with a corruption error.
+- **Handles working after close.** `Tree` handles outlived `Db::close()`, so
+  writes after close could stale the snapshot and the file lock was released
+  while handles still used the file. Operations now return `ApiError::Closed`
+  after close or drop; `close()` waits for in-flight writes; a `RangeIter`
+  created before close can still be read; the lock is held until the last
+  handle is dropped.
+- Superblock and snapshot version errors no longer say "manifest".
+
+### Added
+- `ApiError::Closed`.
+- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
+- `loom-model` crate modelling the commit publish protocol (branch
+  `CASPtrPlusGeneration`, not yet on `main`).
+
+## [0.7.2] - 2026-11-01
 ### Fixed
 - Corrected stale entries in the documentation.
 
