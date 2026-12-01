@@ -867,19 +867,28 @@ fn cache_concurrent_read_write() -> Result<()> {
             thread::spawn(move || {
                 let mut reads = 0u64;
                 b.wait(); // synchronise with writer
-                while !d.load(Ordering::Relaxed) {
-                    // Read a key that was inserted before readers started.
-                    // Since writers commit each update, the reader may see
-                    // either the original or the updated value.
+                // Do a full pass before checking `done`: the writer may finish
+                // before this thread is scheduled, and the test must not depend
+                // on that timing.
+                loop {
+                    // Every key was inserted before the readers started, so it
+                    // must always be found, with either the original or the
+                    // updated value. A missing key or an error means a reader
+                    // saw a broken snapshot.
                     for i in 0..50 {
-                        if let Ok(Some(val)) = t.search(k(i)) {
-                            assert!(
-                                val == v_bytes(i) || val == format!("upd_{i}").into_bytes(),
-                                "unexpected value for key {i}: {:?}",
-                                val
-                            );
-                            reads += 1;
-                        }
+                        let val = t
+                            .search(k(i))
+                            .unwrap_or_else(|e| panic!("search for key {i} failed: {e}"))
+                            .unwrap_or_else(|| panic!("key {i} missing"));
+                        assert!(
+                            val == v_bytes(i) || val == format!("upd_{i}").into_bytes(),
+                            "unexpected value for key {i}: {:?}",
+                            val
+                        );
+                        reads += 1;
+                    }
+                    if d.load(Ordering::Relaxed) {
+                        break;
                     }
                 }
                 reads
@@ -909,7 +918,7 @@ fn cache_concurrent_read_write() -> Result<()> {
     done.store(true, Ordering::Relaxed);
     for h in readers {
         let reads = h.join().expect("reader thread panicked");
-        assert!(reads > 0, "reader should have completed at least one read");
+        assert!(reads >= 50, "each reader completes at least one full pass");
     }
 
     Ok(())

@@ -105,8 +105,10 @@ The monotonic `txn_id` makes the CAS ABA-safe.
 
 **Readers.** A reader pins the current epoch and walks an immutable snapshot; it never
 blocks writers. Writers retire replaced pages with the commit epoch, and a page is freed
-only when no reader is pinned at or before it. Pin and unpin currently take a mutex, and
-nested pins on one thread are broken (see [ROADMAP.md](ROADMAP.md#known-bugs)).
+only when no reader is pinned at or before it. Pins are re-entrant: a `get` or `put` on any
+tree of the same database, issued inside a `RangeIter` loop on the same thread (e.g. looking
+up a related key in another tree), keeps the iterator's snapshot protected. Pin and unpin
+take a mutex.
 
 ---
 
@@ -217,6 +219,10 @@ storage, LMDB or redb.
 - Key codecs must preserve order, or range scans return wrong results.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
 - Reopening a directory fails while any `Tree` handle from a closed `Db` is still alive.
+- A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the
+  loop is a separate commit, so read-modify-write based on iterator values can lose a
+  concurrent update to the same key. Prefer staging changes in a `WriteTxn` and
+  committing after the loop.
 
 ---
 

@@ -37,6 +37,13 @@ path to a stable 1.0.0.
   created before close can still be read; the lock is held until the last
   handle is dropped.
 - Superblock and snapshot version errors no longer say "manifest".
+- **Nested epoch pins.** A `get` or `put` on any tree inside a `RangeIter` loop on
+  the same thread (e.g. a lookup in a related tree) unregistered the iterator, so commits could reclaim pages it was still
+  reading: it returned values written after its snapshot and could stop early.
+  Pins are now re-entrant (per-thread depth; the oldest epoch is kept).
+- `cache_concurrent_read_write` no longer fails when a reader thread is scheduled after
+  the writer finishes, and now fails on a missing key or read error instead of
+  skipping them.
 
 ### Added
 - `ApiError::Closed`.

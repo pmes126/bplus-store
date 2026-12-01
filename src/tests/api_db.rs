@@ -1301,3 +1301,89 @@ fn close_racing_a_writer_keeps_every_acknowledged_write() {
     // safe to reuse.
     reopen_write_and_verify(dir.path(), acked, 500);
 }
+
+// ---------------------------------------------------------------------------
+// Re-entrant epoch pins: operations nested inside an open RangeIter on the
+// same thread must not unregister the iterator's snapshot
+// ---------------------------------------------------------------------------
+
+#[test]
+fn iterator_snapshot_survives_same_thread_reads_and_writes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    with_deadline(60, move || {
+        let db = Db::open(&path).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 16).unwrap();
+        for i in 0..3000u64 {
+            tree.put(&i, &format!("v{i}")).unwrap();
+        }
+
+        let mut expected = 0u64;
+        for entry in tree.range(&0, &3000).unwrap() {
+            let (k, v) = entry.unwrap();
+            // The iterator must keep showing the snapshot it started with.
+            assert_eq!(k, expected, "keys must arrive in order, none skipped");
+            assert_eq!(
+                v,
+                format!("v{k}"),
+                "key {k}: a value written after the snapshot"
+            );
+            expected += 1;
+
+            if k % 50 == 0 {
+                // A nested read and enough nested commits to trigger
+                // reclamation of pages the iterator still needs.
+                assert!(tree.get(&0).unwrap().is_some());
+                for j in 0..40u64 {
+                    tree.put(&(j * 70 % 3000), &format!("new{j}-{k}")).unwrap();
+                }
+            }
+        }
+        assert_eq!(expected, 3000, "the iteration must visit every key");
+    });
+}
+
+#[test]
+fn iterator_snapshot_survives_a_lookup_in_another_tree() {
+    // All trees share one epoch registry, so a lookup in tree `b` inside a scan
+    // of tree `a` is a nested pin. Meanwhile another thread commits to `a`,
+    // retiring pages the scan still needs.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    with_deadline(60, move || {
+        let db = Db::open(&path).unwrap();
+        let a = std::sync::Arc::new(db.create_tree::<u64, String>("a", 16).unwrap());
+        let b = db.create_tree::<u64, String>("b", 16).unwrap();
+        for i in 0..3000u64 {
+            a.put(&i, &format!("v{i}")).unwrap();
+        }
+        b.put(&0, &"related".to_string()).unwrap();
+
+        let mut expected = 0u64;
+        for entry in a.range(&0, &3000).unwrap() {
+            let (k, v) = entry.unwrap();
+            assert_eq!(k, expected, "keys must arrive in order, none skipped");
+            assert_eq!(
+                v,
+                format!("v{k}"),
+                "key {k}: a value written after the snapshot"
+            );
+            expected += 1;
+
+            if k % 50 == 0 {
+                assert!(b.get(&0).unwrap().is_some());
+                let writer = std::sync::Arc::clone(&a);
+                std::thread::spawn(move || {
+                    for j in 0..40u64 {
+                        writer
+                            .put(&(j * 70 % 3000), &format!("new{j}-{k}"))
+                            .unwrap();
+                    }
+                })
+                .join()
+                .unwrap();
+            }
+        }
+        assert_eq!(expected, 3000, "the iteration must visit every key");
+    });
+}

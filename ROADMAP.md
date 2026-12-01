@@ -8,15 +8,21 @@ releases will not break.
 
 ## Known bugs
 
-Both are 1.0 blockers.
+All are 1.0 blockers.
 
-- [ ] **Nested pins on one thread break snapshot isolation.** The reader
-  registry (`EpochManager::active_readers`) holds one entry per thread. A `get`
-  or `put` issued while a `RangeIter` is open on the same thread overwrites the
-  iterator's epoch, and its guard then removes the entry. The iterator is no
-  longer protected, so commits can reclaim pages it is reading. Reproduced: an
-  iteration over 3,000 keys with same-thread updates returned a post-snapshot
-  value and stopped after 72 entries. Fixed by the reader-slot redesign below.
+- [ ] **Two handles to the same tree lose writes.** Each `open_tree` /
+  `create_tree` builds a separate `BPlusTree` with its own committed root, so
+  handles don't see each other's writes and a commit through one discards the
+  other's. Reproduced single-threaded: after `a.put(1)` and `b.put(2)` on two
+  handles of one tree, only key 2 survives a reopen. Fix: the `Database` keeps a
+  registry `TreeId → shared tree state` (one `BPlusTree` plus a per-tree
+  `WriteGate`), and every handle to a tree shares it.
+- [ ] **`drop_tree` leaves live handles able to write.** It frees the tree's pages,
+  including its metadata pages, immediately. A handle that still exists writes
+  metadata to those page IDs, which may now belong to another tree, corrupting
+  it. Fix, on top of the registry: close the tree's gate (waiting for its
+  in-flight writes) so later operations return an error, then retire its pages
+  through the epoch manager so open iterators finish safely.
 - [ ] **The previous root page leaks on every commit.**
   `propagate_node_update` reclaims each replaced child but not the old root,
   and `write_and_propagate` does not reclaim the old leaf when it is the root.
@@ -28,16 +34,19 @@ Both are 1.0 blockers.
 
 ## Reader-slot redesign
 
-Replaces the `active_readers` mutex, which every read takes twice, and fixes
-the nested-pin bug.
+Replaces the `active_readers` mutex, which every read takes twice. Must keep
+the re-entrancy of the current registry (a per-thread depth).
 
 - [ ] Fixed array of cache-padded `AtomicU64` slots (0 = unpinned); a thread
   claims a slot once and caches its index in thread-local storage.
 - [ ] Pin: store the epoch, then a `SeqCst` fence before reading tree state
   (Acquire/Release alone does not order the store before the reclaimer's scan).
 - [ ] Unpin: store 0. Reclaimer: minimum over non-zero slots, without a lock.
-- [ ] Nesting: a thread-local depth; set the slot on the outermost pin only and
-  clear it when the depth returns to 0.
+- [ ] Nesting: set the slot on the outermost pin only and clear it when the depth
+  returns to 0. Decide where the depth lives: a thread-local counter, as in
+  crossbeam-epoch (cheapest; the guard, and so `RangeIter`, becomes `!Send`), or
+  packed with the epoch in the slot and updated by CAS (guards record their slot
+  index and stay `Send`).
 - [ ] Release the slot on thread exit; support several `EpochManager`s per
   thread.
 - [ ] Loom model of pin versus reclaim.
@@ -58,9 +67,6 @@ the nested-pin bug.
 - **Module cycles.** `storage`, `bplustree`, and `database` import from each other
   (`NodeId`/`NodeView` live in `bplustree`, `Metadata` in `database`). Move them to
   lower modules, as was done for `tree_spec`.
-- **Flaky test.** `cache_concurrent_read_write` asserts that every reader thread read at
-  least once, which depends on scheduling. Readers should finish one pass before
-  checking the stop flag.
 
 ## Path to 1.0
 
@@ -91,6 +97,9 @@ Each phase depends on the previous one.
 
 - [ ] Atomic commits across trees: one commit record for several trees. Also
   the natural place to persist the freelist per commit.
+- [ ] Transactional scan-and-modify (`retain`, `update_range`): scan and changes
+  in one commit, retried on conflict. Writing through `put` inside a `RangeIter`
+  loop is not transactional (see README *Gotchas*).
 - [ ] Read snapshots spanning all trees at one committed version.
 - [ ] Secondary indexes, maintained in the same commit as their tree.
 - [ ] Benchmarks against redb and LMDB on the target workload: many concurrent
