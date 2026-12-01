@@ -1,6 +1,6 @@
-use crate::api::{KeyEncodingId, TreeId};
 use crate::database::manifest::{ManifestRec, ManifestRec::*};
 use crate::keyfmt::KeyFormat;
+use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use std::collections::HashMap;
 /// Persistent catalog entry describing one logical B+ tree.

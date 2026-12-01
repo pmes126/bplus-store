@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use portable_atomic::AtomicU128;
 
-use crate::api::{KeyEncodingId, TreeId};
 use crate::bplustree::NodeView;
 use crate::bplustree::node_view::NodeViewError;
 use crate::bplustree::packed_meta::PackedMeta;
@@ -16,6 +15,7 @@ use crate::storage::epoch::COMMIT_COUNT;
 use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::{MetadataError, MetadataManager};
 use crate::storage::{HasEpoch, NodeStorage, PageStorage, StorageError};
+use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use std::result::Result;
 use thiserror::Error;
