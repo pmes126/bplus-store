@@ -7,14 +7,15 @@
 //! Both point to the same `Arc<S>`, so page-allocation counters stay in sync.
 
 pub mod catalog;
+pub(crate) mod gate;
 pub mod manifest;
 pub mod metadata;
 pub mod superblock;
 
-use crate::api::{KeyEncodingId, KeyLimits, TreeId};
 use crate::bplustree::NodeView;
 use crate::bplustree::tree::{BPlusTree, SharedBPlusTree};
 use crate::database::catalog::{Catalog, TreeMeta};
+use crate::database::gate::Lifecycle;
 use crate::database::manifest::ManifestRec;
 use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
@@ -30,6 +31,7 @@ use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::MetadataManager;
 use crate::storage::paged_node_storage::PagedNodeStorage;
 use crate::storage::{NodeStorage, PageStorage};
+use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
 
 use std::fs::File;
 use std::path::Path;
@@ -73,10 +75,9 @@ pub struct Database<S: PageStorage + Send + Sync + 'static> {
     catalog: RwLock<Catalog>,
     format_version: u32,
     base_path: std::path::PathBuf,
-    /// Exclusive lock file handle. Held for the lifetime of the database to
-    /// prevent concurrent access from another process. The `flock` is released
-    /// automatically when this `File` is dropped.
-    _lock_file: File,
+    /// Write gate and exclusive lock file, shared with every `Tree` handle so
+    /// that the lock outlives the `Database` while handles exist.
+    lifecycle: Arc<Lifecycle>,
 }
 
 impl<S: PageStorage + Send + Sync + 'static> Database<S> {
@@ -221,6 +222,18 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         let next_pid = self.meta_storage.as_ref().get_next_page_id();
         write_freepages_snapshot(&freelist_path, next_pid, &freed)?;
         Ok(())
+    }
+
+    /// Returns the lifecycle shared with handles to this database.
+    pub(crate) fn lifecycle(&self) -> Arc<Lifecycle> {
+        Arc::clone(&self.lifecycle)
+    }
+
+    /// Closes the database to further operations and waits for writes already
+    /// in progress, so that a freelist snapshot written afterwards cannot go
+    /// stale. Idempotent.
+    pub(crate) fn close_to_operations(&self) {
+        self.lifecycle.close();
     }
 
     /// Returns the on-disk format version read from the superblock.
@@ -525,7 +538,7 @@ where
         catalog: RwLock::new(catalog),
         format_version,
         base_path: base.to_path_buf(),
-        _lock_file: lock_file,
+        lifecycle: Arc::new(Lifecycle::new(lock_file)),
     })
 }
 
