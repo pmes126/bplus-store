@@ -309,10 +309,16 @@ next commit: no reader pinned
 - After each commit, pages retired at or before the oldest pinned epoch (the current epoch
   when no reader is pinned) are freed and evicted from the cache.
 
-Registry: `Mutex<HashMap<ThreadId, Epoch>>`. The epoch load and registration happen under
-the same lock, so a reclaimer either sees the reader or the reader sees the newer epoch.
-Known issues (both in ROADMAP): every pin and unpin takes the mutex, and the registry
-holds one entry per thread, so a nested pin unregisters the outer reader.
+Registry: `Mutex<HashMap<ThreadId, ReaderEntry>>`, where an entry is the thread's first
+pinned epoch and a pin depth. The epoch load and registration happen under the same lock,
+so a reclaimer either sees the reader or the reader sees the newer epoch.
+
+Pins are re-entrant. The registry is shared by all trees of a database, so a `get` or `put`
+on any tree inside a `RangeIter` loop on the same thread is a nested pin. It increments
+the depth and keeps the older epoch, which protects the outer snapshot and everything newer
+the nested operation reads. The entry is removed when the last guard drops; a guard records
+its thread id, so it can be dropped on another thread. Every pin and unpin still takes the
+mutex (the lock-free slot design is in ROADMAP).
 
 A long-lived reader delays reclamation of everything retired after it pinned.
 
@@ -452,7 +458,7 @@ build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and
 | Bug | Cause | Fix |
 |-----|-------|-----|
 | Reader's pages freed under it | `pin()` read the epoch, then registered; a reclaim could run in between | load and register under one lock |
-| Nested pin unregisters the outer reader | one registry entry per thread; inner guard removes it | partial: internal `*_inner` methods no longer pin. Still open for public calls nested in a `RangeIter` loop (ROADMAP) |
+| Nested pin unregisters the outer reader (reproduced: a same-thread `put` inside a 3,000-key scan returned a post-snapshot value; the scan stopped after 72 keys) | one registry entry per thread; the inner pin overwrote it and the inner guard removed it | internal `*_inner` methods stopped pinning; then the registry became re-entrant (per-thread depth, oldest epoch kept) |
 | `WriteTransaction::commit` read freed pages | the replay walked the tree without a guard | pin for the replay, unpin before `try_commit` |
 | Lost keys under concurrent writers (1–5 per 500-key round) | ABA: `AtomicPtr<Metadata>` CAS matched a reused heap address | CAS on a packed `AtomicU128` with a monotonic `txn_id` |
 
