@@ -8,9 +8,10 @@
 //! Implementations delegate to the buffer-oriented codecs in
 //! [`super::bincode`] so that encoding logic lives in one place.
 
-use crate::api::{ApiError, KeyEncodingId};
+use crate::api::ApiError;
 use crate::codec::bincode::{BeU64, RawBuf, Utf8};
 use crate::codec::{KeyCodec as BufKeyCodec, ValueCodec as BufValueCodec};
+use crate::tree_spec::KeyEncodingId;
 
 /// Encode/decode a typed key as order-preserving bytes.
 pub trait KeyCodec: Sized {

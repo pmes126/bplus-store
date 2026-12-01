@@ -13,6 +13,7 @@ use crate::bplustree::iterator::BPlusTreeIter;
 use crate::bplustree::transaction::{TxnStatus, WriteTransaction};
 use crate::bplustree::tree::SharedBPlusTree;
 use crate::codec::kv::{KeyCodec, ValueCodec};
+use crate::database::gate::Lifecycle;
 use crate::database::{self, Database};
 use crate::keyfmt::KeyFormat;
 use crate::keyfmt::raw::RawFormat;
@@ -24,9 +25,13 @@ type InnerTree = SharedBPlusTree<PagedNodeStorage<FilePageStorage>, FilePageStor
 /// Embedded database handle.
 ///
 /// Storage is shared via `Arc`, so [`Tree`] handles derived from this `Db` are
-/// independently owned and can be freely sent across threads.
+/// independently owned and can be freely sent across threads. They stop
+/// working once the `Db` is closed or dropped; see [`Db::close`].
 pub struct Db {
     database: Arc<Database<FilePageStorage>>,
+    /// Whether dropping this handle writes the freelist snapshot. Always true
+    /// outside tests; [`Db::simulate_crash`] clears it.
+    checkpoint_on_drop: bool,
 }
 
 impl Db {
@@ -39,6 +44,7 @@ impl Db {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Self {
             database: Arc::new(db),
+            checkpoint_on_drop: true,
         })
     }
 
@@ -60,6 +66,7 @@ impl Db {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Tree {
             inner,
+            lifecycle: self.database.lifecycle(),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -81,6 +88,7 @@ impl Db {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Tree {
             inner,
+            lifecycle: self.database.lifecycle(),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -138,21 +146,50 @@ impl Db {
         self.database.format_version()
     }
 
-    /// Persists the freelist snapshot, returning any I/O error from the
-    /// checkpoint step.
+    /// Closes the database and writes the freelist snapshot, returning any
+    /// I/O error from the snapshot write.
     ///
-    /// After this call the `Db` is consumed. The underlying `Database` is
-    /// dropped when the last `Arc` reference (including any live [`Tree`]
-    /// handles) goes away.
-    pub fn close(self) -> Result<(), ApiError> {
+    /// From this point every operation on a [`Tree`] handle from this
+    /// database (and on a [`WriteTxn`] not yet committed) returns
+    /// [`ApiError::Closed`]. `close` first waits for writes already in
+    /// progress on other threads, so the snapshot reflects every committed
+    /// write. A [`RangeIter`] created before `close` keeps working until it is
+    /// dropped: it only reads its snapshot.
+    ///
+    /// The database's file lock is held until the last handle (this `Db`, or
+    /// any [`Tree`] still alive) is dropped, so another process cannot open the
+    /// database while a handle could still read from it.
+    ///
+    /// Dropping a `Db` without calling `close` does the same, but can only
+    /// report a snapshot-write failure on stderr.
+    pub fn close(mut self) -> Result<(), ApiError> {
+        self.checkpoint_on_drop = false;
+        self.database.close_to_operations();
         self.database
             .checkpoint_freelist()
             .map_err(|e| ApiError::Internal(e.to_string()))
+    }
+
+    /// Drops the handle the way a crash would: no freelist checkpoint and no
+    /// other shutdown work. Committed data is already durable; only state that
+    /// a clean close would persist is lost. Releases the database lock once
+    /// the last [`Tree`] handle is also dropped, so tests can reopen the same
+    /// directory in-process.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn simulate_crash(mut self) {
+        self.checkpoint_on_drop = false;
+        // Like a crashed process, surviving handles must not write.
+        self.database.close_to_operations();
     }
 }
 
 impl Drop for Db {
     fn drop(&mut self) {
+        if !self.checkpoint_on_drop {
+            return;
+        }
+        self.database.close_to_operations();
         // Best-effort freelist checkpoint; nothing useful to do with the error
         // since Drop can't propagate it. Use `Db::close()` for error handling.
         if let Err(e) = self.database.checkpoint_freelist() {
@@ -172,6 +209,9 @@ where
     V: ValueCodec,
 {
     inner: InnerTree,
+    /// Shared with the database: keeps its file lock held while this handle
+    /// exists, and carries the gate that rejects operations after close.
+    lifecycle: Arc<Lifecycle>,
     _k: PhantomData<fn() -> K>,
     _v: PhantomData<fn() -> V>,
 }
@@ -183,6 +223,7 @@ where
 {
     /// Inserts or replaces the value for `key`.
     pub fn put(&self, key: &K, value: &V) -> Result<(), ApiError> {
+        let _write = self.lifecycle.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.insert(key.encode(), value.encode());
         match txn.commit(&self.inner)? {
@@ -193,6 +234,7 @@ where
 
     /// Returns the value for `key`, or `None` if the key is absent.
     pub fn get(&self, key: &K) -> Result<Option<V>, ApiError> {
+        self.lifecycle.check_open()?;
         let kb = key.encode();
         match self.inner.search(kb)? {
             Some(bytes) => Ok(Some(V::decode(&bytes)?)),
@@ -202,12 +244,14 @@ where
 
     /// Returns `true` if `key` exists in the tree, without decoding the value.
     pub fn contains_key(&self, key: &K) -> Result<bool, ApiError> {
+        self.lifecycle.check_open()?;
         let kb = key.encode();
         Ok(self.inner.contains_key(kb)?)
     }
 
     /// Deletes the value for `key`. Returns an error if the key is not found.
     pub fn delete(&self, key: &K) -> Result<(), ApiError> {
+        let _write = self.lifecycle.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.delete(key.encode());
         match txn.commit(&self.inner)? {
@@ -227,6 +271,7 @@ where
     /// Returns a forward range iterator from `start` (inclusive) to `end`
     /// (exclusive).
     pub fn range(&self, start: &K, end: &K) -> Result<RangeIter<'_, K, V>, ApiError> {
+        self.lifecycle.check_open()?;
         let start_bytes = start.encode();
         let end_bytes = end.encode();
         let inner = self.inner.search_range(&start_bytes, Some(&end_bytes))?;
@@ -240,6 +285,7 @@ where
     /// Returns a forward range iterator from `start` (inclusive) to the end
     /// of the tree.
     pub fn range_from(&self, start: &K) -> Result<RangeIter<'_, K, V>, ApiError> {
+        self.lifecycle.check_open()?;
         let start_bytes = start.encode();
         let inner = self.inner.search_range(&start_bytes, None)?;
         Ok(RangeIter {
@@ -297,6 +343,7 @@ where
     /// Commits all staged operations. Returns `Err(ApiError::TxnAborted)` if
     /// the retry budget is exhausted.
     pub fn commit(mut self) -> Result<(), ApiError> {
+        let _write = self.tree.lifecycle.begin_write()?;
         match self.inner.commit(&self.tree.inner)? {
             TxnStatus::Committed => Ok(()),
             TxnStatus::Aborted => Err(ApiError::TxnAborted),

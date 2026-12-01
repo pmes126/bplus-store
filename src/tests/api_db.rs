@@ -859,3 +859,445 @@ fn format_version_returns_superblock_version() {
     let db = Db::open(dir.path()).unwrap();
     assert_eq!(db.format_version(), SUPERBLOCK_VERSION);
 }
+
+// ---------------------------------------------------------------------------
+// Crash recovery: page allocator state after an unclean shutdown
+// ---------------------------------------------------------------------------
+
+/// Runs `f` on a helper thread and fails the test if it has not finished
+/// within `secs` seconds. Allocator corruption tends to surface as a tree
+/// walk that never terminates rather than as an error, so without a deadline
+/// the regression would hang the suite instead of failing it.
+fn with_deadline<F>(secs: u64, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(()) => handle.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // The closure panicked; re-raise its panic.
+            if let Err(e) = handle.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("operation did not finish within {secs}s (likely a corrupt tree)")
+        }
+    }
+}
+
+/// Opens `dir`, fills tree `t` with keys `0..n` as `old-{i}`, then drops the
+/// handles without a clean close.
+fn fill_then_crash(dir: &std::path::Path, n: u64) {
+    let db = Db::open(dir).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    for i in 0..n {
+        tree.put(&i, &format!("old-{i}")).unwrap();
+    }
+    drop(tree);
+    db.simulate_crash();
+}
+
+#[test]
+fn writes_after_unclean_shutdown_do_not_overwrite_live_pages() {
+    let dir = TempDir::new().unwrap();
+    fill_then_crash(dir.path(), 2000);
+    assert!(
+        !dir.path().join("freelist.snapshot").exists(),
+        "a simulated crash must not write the freelist snapshot"
+    );
+
+    let path = dir.path().to_path_buf();
+    with_deadline(30, move || {
+        let db = Db::open(&path).unwrap();
+        let tree = db.open_tree::<u64, String>("t").unwrap();
+        // Enough new writes to exhaust any dead pages a restarted allocator
+        // could reuse harmlessly, so live pages would be hit next.
+        for i in 10_000..10_500u64 {
+            tree.put(&i, &format!("new-{i}")).unwrap();
+        }
+        for i in 0..2000u64 {
+            assert_eq!(
+                tree.get(&i).unwrap().as_deref(),
+                Some(format!("old-{i}").as_str()),
+                "key {i} written before the crash must survive"
+            );
+        }
+        for i in 10_000..10_500u64 {
+            assert_eq!(
+                tree.get(&i).unwrap().as_deref(),
+                Some(format!("new-{i}").as_str()),
+            );
+        }
+        let all: Vec<_> = tree
+            .range(&0, &u64::MAX)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            all.len(),
+            2500,
+            "a full scan must see every key exactly once"
+        );
+    });
+}
+
+/// Reopens `dir` after a crash, writes `extra` new keys, and checks that every
+/// key from `fill_then_crash(dir, n)` and every new key reads back correctly.
+fn reopen_write_and_verify(dir: &std::path::Path, n: u64, extra: u64) {
+    let path = dir.to_path_buf();
+    with_deadline(30, move || {
+        let db = Db::open(&path).unwrap();
+        let tree = db.open_tree::<u64, String>("t").unwrap();
+        for i in 0..extra {
+            tree.put(&(100_000 + i), &format!("new-{i}")).unwrap();
+        }
+        for i in 0..n {
+            assert_eq!(
+                tree.get(&i).unwrap().as_deref(),
+                Some(format!("old-{i}").as_str()),
+                "key {i} written before the crash must survive"
+            );
+        }
+        for i in 0..extra {
+            assert_eq!(
+                tree.get(&(100_000 + i)).unwrap().as_deref(),
+                Some(format!("new-{i}").as_str()),
+            );
+        }
+        drop(tree);
+        db.close().unwrap();
+    });
+}
+
+#[test]
+fn snapshot_is_deleted_on_open() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, String>("t", 64).unwrap();
+        db.close().unwrap();
+    }
+    let snapshot = dir.path().join("freelist.snapshot");
+    assert!(snapshot.exists(), "a clean close writes the snapshot");
+    let db = Db::open(dir.path()).unwrap();
+    assert!(
+        !snapshot.exists(),
+        "open must consume the snapshot so a later crash cannot leave a stale one"
+    );
+    drop(db);
+}
+
+#[test]
+fn crash_after_a_clean_close_does_not_reuse_live_pages() {
+    // Session 1 closes cleanly and writes a snapshot. Session 2 writes more,
+    // then crashes. A snapshot left over from session 1 would describe pages
+    // that session 2 has since put to use.
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        for i in 0..1000u64 {
+            tree.put(&i, &format!("old-{i}")).unwrap();
+        }
+        drop(tree);
+        db.close().unwrap();
+    }
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.open_tree::<u64, String>("t").unwrap();
+        for i in 1000..2000u64 {
+            tree.put(&i, &format!("old-{i}")).unwrap();
+        }
+        drop(tree);
+        db.simulate_crash();
+    }
+    reopen_write_and_verify(dir.path(), 2000, 500);
+}
+
+/// Damages snapshot bytes in place.
+type Damage = fn(&mut Vec<u8>);
+
+#[test]
+fn corrupt_snapshot_falls_back_to_rebuild() {
+    // Each case damages a valid snapshot the way a crash or bad disk might.
+    let cases: [(&str, Damage); 4] = [
+        ("truncated", |b| {
+            let len = b.len();
+            b.truncate(len - 4);
+        }),
+        ("zero-filled", |b| b.iter_mut().for_each(|x| *x = 0)),
+        ("id bytes zeroed", |b| {
+            let len = b.len();
+            b[len - 8..].iter_mut().for_each(|x| *x = 0);
+        }),
+        ("trailing garbage", |b| b.extend_from_slice(&[0xAB; 8])),
+    ];
+    for (name, damage) in cases {
+        let dir = TempDir::new().unwrap();
+        {
+            let db = Db::open(dir.path()).unwrap();
+            let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+            for i in 0..1000u64 {
+                tree.put(&i, &format!("old-{i}")).unwrap();
+            }
+            // Fill and drop a second tree so the freelist is non-empty at
+            // close (dropping a tree frees all of its pages).
+            let scratch = db.create_tree::<u64, String>("scratch", 64).unwrap();
+            for i in 0..1000u64 {
+                scratch.put(&i, &format!("s-{i}")).unwrap();
+            }
+            drop((tree, scratch));
+            db.drop_tree("scratch").unwrap();
+            db.close().unwrap();
+        }
+        let snapshot = dir.path().join("freelist.snapshot");
+        let mut bytes = std::fs::read(&snapshot).unwrap();
+        assert!(
+            bytes.len() > 24 + 8,
+            "{name}: snapshot should hold page ids"
+        );
+        damage(&mut bytes);
+        std::fs::write(&snapshot, &bytes).unwrap();
+
+        assert!(
+            crate::database::superblock::read_freepages_snapshot(&snapshot).is_err(),
+            "{name}: damaged snapshot must fail verification"
+        );
+        reopen_write_and_verify(dir.path(), 1000, 500);
+    }
+}
+
+#[test]
+fn rebuilt_freelist_is_exactly_the_unreachable_pages() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let keep = db.create_tree::<u64, String>("t", 64).unwrap();
+        let gone = db.create_tree::<u64, String>("gone", 64).unwrap();
+        for i in 0..2000u64 {
+            keep.put(&i, &format!("old-{i}")).unwrap();
+            gone.put(&i, &format!("gone-{i}")).unwrap();
+        }
+        for i in 0..500u64 {
+            keep.delete(&(i * 4)).unwrap();
+        }
+        drop((keep, gone));
+        // Dropping a tree frees its pages in memory only; the crash loses that.
+        db.drop_tree("gone").unwrap();
+        db.simulate_crash();
+    }
+
+    let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
+    let (high_water, free) = db.allocator_state();
+    let live = db.live_pages();
+    let free_set: std::collections::HashSet<u64> = free.iter().copied().collect();
+
+    assert_eq!(free.len(), free_set.len(), "no page may be listed twice");
+    assert!(
+        free_set.is_disjoint(&live),
+        "a live page is on the freelist"
+    );
+    let first_allocatable = 16;
+    let accounted: std::collections::HashSet<u64> = live.union(&free_set).copied().collect();
+    let expected: std::collections::HashSet<u64> = (first_allocatable..high_water).collect();
+    assert_eq!(
+        accounted, expected,
+        "every page below the high-water mark must be either live or free"
+    );
+    assert!(
+        free.len() > 100,
+        "COW garbage and the dropped tree should yield many free pages, got {}",
+        free.len()
+    );
+}
+
+/// Crashes a populated database, then overwrites one page of tree `t` with
+/// `fill`. Returns the damaged page id.
+fn crash_and_damage_root(dir: &std::path::Path, fill: u8) -> u64 {
+    use std::os::unix::fs::FileExt;
+    fill_then_crash(dir, 2000);
+    let root = {
+        let db = database::open::<FilePageStorage, _>(dir).unwrap();
+        db.committed_root("t")
+        // Dropping a `Database` directly writes no snapshot, so the next open
+        // must rebuild the freelist again.
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("data.db"))
+        .unwrap();
+    file.write_all_at(
+        &[fill; crate::layout::PAGE_SIZE],
+        root * crate::layout::PAGE_SIZE as u64,
+    )
+    .unwrap();
+    file.sync_all().unwrap();
+    root
+}
+
+#[test]
+fn open_fails_when_a_tree_cannot_be_walked_during_rebuild() {
+    // 0xFF yields an undecodable node; zeros decode as an internal node whose
+    // child pointer (page 0) is out of range. Both must be reported, not
+    // papered over.
+    for fill in [0xFF, 0x00] {
+        let dir = TempDir::new().unwrap();
+        crash_and_damage_root(dir.path(), fill);
+
+        match database::open::<FilePageStorage, _>(dir.path()) {
+            Err(DatabaseError::Corruption(msg)) => {
+                assert!(
+                    msg.contains("tree t"),
+                    "fill {fill:#x}: error should name the tree: {msg}"
+                );
+            }
+            Err(other) => panic!("fill {fill:#x}: expected a corruption error, got {other:?}"),
+            Ok(_) => panic!("fill {fill:#x}: open must fail when a tree cannot be walked"),
+        }
+        assert!(
+            Db::open(dir.path()).is_err(),
+            "fill {fill:#x}: the API open must fail too"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closed-handle gate: Tree handles must stop working once the Db is closed
+// ---------------------------------------------------------------------------
+
+fn is_closed<T: std::fmt::Debug>(r: Result<T, crate::api::ApiError>) -> bool {
+    matches!(r, Err(crate::api::ApiError::Closed))
+}
+
+#[test]
+fn every_tree_operation_fails_after_close() {
+    for close_explicitly in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        tree.put(&1, &"one".to_string()).unwrap();
+        let mut staged = tree.txn();
+        staged.insert(&2, &"two".to_string());
+        if close_explicitly {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+
+        let how = if close_explicitly { "close()" } else { "drop" };
+        assert!(
+            is_closed(tree.put(&3, &"three".to_string())),
+            "put after {how}"
+        );
+        assert!(is_closed(tree.delete(&1)), "delete after {how}");
+        assert!(is_closed(tree.get(&1)), "get after {how}");
+        assert!(is_closed(tree.contains_key(&1)), "contains_key after {how}");
+        assert!(
+            is_closed(tree.range(&0, &10).map(|_| ())),
+            "range after {how}"
+        );
+        assert!(
+            is_closed(tree.range_from(&0).map(|_| ())),
+            "range_from after {how}"
+        );
+        assert!(is_closed(staged.commit()), "txn commit after {how}");
+    }
+}
+
+#[test]
+fn writes_after_close_cannot_make_the_snapshot_stale() {
+    // Before the gate, a handle that kept writing after close used pages the
+    // snapshot listed as free, and the next open handed them out again.
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        let scratch = db.create_tree::<u64, String>("scratch", 64).unwrap();
+        for i in 0..1000u64 {
+            tree.put(&i, &format!("old-{i}")).unwrap();
+            scratch.put(&i, &format!("s-{i}")).unwrap();
+        }
+        drop(scratch);
+        db.drop_tree("scratch").unwrap();
+        db.close().unwrap();
+        for i in 1000..2000u64 {
+            assert!(is_closed(tree.put(&i, &format!("old-{i}"))));
+        }
+    }
+    reopen_write_and_verify(dir.path(), 1000, 500);
+}
+
+#[test]
+fn file_lock_is_held_until_the_last_handle_is_dropped() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    db.close().unwrap();
+    assert!(
+        Db::open(dir.path()).is_err(),
+        "the database must stay locked while a Tree handle is alive"
+    );
+    drop(tree);
+    assert!(
+        Db::open(dir.path()).is_ok(),
+        "the lock is released with the last handle"
+    );
+}
+
+#[test]
+fn iterator_opened_before_close_keeps_reading() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    // Closing on the thread that holds the iterator must not wait for it.
+    with_deadline(30, move || {
+        let db = Db::open(&path).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        for i in 0..500u64 {
+            tree.put(&i, &format!("v{i}")).unwrap();
+        }
+        let iter = tree.range(&0, &500).unwrap();
+        db.close().unwrap();
+        let read: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
+        assert_eq!(read.len(), 500);
+        assert_eq!(read[499], (499, "v499".to_string()));
+    });
+}
+
+#[test]
+fn close_racing_a_writer_keeps_every_acknowledged_write() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = std::sync::Arc::new(db.create_tree::<u64, String>("t", 64).unwrap());
+
+    let writer = {
+        let tree = std::sync::Arc::clone(&tree);
+        std::thread::spawn(move || {
+            let mut acked = 0u64;
+            loop {
+                match tree.put(&acked, &format!("old-{acked}")) {
+                    Ok(()) => acked += 1,
+                    Err(crate::api::ApiError::Closed) => return acked,
+                    Err(e) => panic!("unexpected error: {e}"),
+                }
+            }
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    db.close().unwrap();
+    let acked = writer.join().unwrap();
+    assert!(
+        acked > 0,
+        "the writer should have committed before the close"
+    );
+    drop(tree);
+
+    // Every acknowledged write survives, and the snapshot written by close is
+    // safe to reuse.
+    reopen_write_and_verify(dir.path(), acked, 500);
+}

@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod codec;
+pub(crate) mod tree_spec;
 
 #[allow(dead_code)]
 pub(crate) mod bplustree;

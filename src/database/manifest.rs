@@ -3,8 +3,8 @@
 pub mod reader;
 pub mod writer;
 
-use crate::api::{KeyEncodingId, KeyLimits, TreeId};
 use crate::keyfmt::KeyFormat;
+use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
 use std::io::{self, Read, Write};
 
 pub(crate) const TAG_CREATE_TREE: u8 = 1;
