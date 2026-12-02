@@ -69,6 +69,10 @@ pub enum TreeError {
     /// A node-view operation failed (wrong kind or underlying page error).
     #[error(transparent)]
     NodeView(#[from] NodeViewError),
+    /// A commit failed after its root was published; see
+    /// [`CommitError::NotDurable`].
+    #[error(transparent)]
+    Commit(#[from] CommitError),
     /// The key-value pair is too large to fit in a single page.
     #[error(
         "entry too large: key ({key_len} bytes) + value ({val_len} bytes) exceeds max {max_len} bytes"
@@ -100,15 +104,20 @@ pub const MAX_ENTRY_PAYLOAD: usize = crate::page::leaf::BUFFER_SIZE / 2 - LEAF_P
 /// Errors that can occur when committing a transaction.
 #[derive(Debug, Error)]
 pub enum CommitError {
-    /// The metadata write failed; the commit was rolled back.
-    #[error("metadata write failed: {0}")]
-    Metadata(#[from] MetadataError),
-    /// A storage error occurred during flush or node reclamation.
+    /// Freeing reclaimed pages failed after the commit was made durable.
     #[error("storage error during commit: {0}")]
     Storage(#[from] StorageError),
     /// The base version is stale; the caller should rebase and retry.
     #[error("stale base — rebase and retry")]
     RebaseRequired,
+    /// The new root was published (readers may already see it), but flushing
+    /// its pages or writing its metadata failed, so it may not survive a
+    /// restart. In-memory state is ahead of the disk and must not be built on:
+    /// the database has to stop until it is reopened. Retrying the flush is not
+    /// safe, since after a failed `fdatasync` the kernel may have dropped the
+    /// dirty pages.
+    #[error("commit published but not durable: {0}")]
+    NotDurable(String),
     /// Commit was aborted by a test failpoint.
     #[error("commit aborted (test injection)")]
     Injected,
@@ -214,7 +223,15 @@ where
     /// Approximate entry count. Published after durability; eventually-consistent
     /// with respect to the root swap (the field is documented approximate).
     size: AtomicU64,
+    /// Called with the new `txn_id` right after a successful CAS, before the
+    /// commit is made durable; lets tests stall a commit there.
+    #[cfg(any(test, feature = "testing"))]
+    after_publish_hook: std::sync::Mutex<Option<AfterPublishHook>>,
 }
+
+/// See `BPlusTree::after_publish_hook`.
+#[cfg(any(test, feature = "testing"))]
+pub type AfterPublishHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// Default [`TxnTracker`] implementation that accumulates node accounting in memory.
 #[derive(Default)]
@@ -408,6 +425,12 @@ where
         self.inner.base_word()
     }
 
+    /// See [`BPlusTree::set_after_publish_hook`]; for testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_after_publish_hook(&self, hook: Option<AfterPublishHook>) {
+        self.inner.set_after_publish_hook(hook);
+    }
+
     #[allow(clippy::should_implement_trait)]
     /// Returns a new shared handle pointing to the same tree.
     pub fn clone(&self) -> Self {
@@ -559,6 +582,8 @@ where
             committed: AtomicU128::new(word),
             order,
             size: AtomicU64::new(meta.size),
+            #[cfg(any(test, feature = "testing"))]
+            after_publish_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -1546,6 +1571,13 @@ where
         match result {
             // CAS succeeded; the new root word is published. Make it durable.
             Ok(_) => {
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    let hook = self.after_publish_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook(new_txn_id);
+                    }
+                }
                 let slot = if new_txn_id % 2 == 0 {
                     self.meta_a
                 } else {
@@ -1564,21 +1596,18 @@ where
                     checksum: 0,
                 };
 
-                // Flush Pages first for durability! Metadata must not be visible until the new
-                // tree state is durable.
-                self.storage.flush()?;
-                // Write the new metadata to the page storage, making it visible to future readers.
-                let res = MetadataManager::commit_metadata_with_object(
-                    &*self.page_storage,
-                    slot,
-                    &metadata,
-                );
-                if let Err(e) = res {
-                    // Metadata write failed; roll the publish word back to the base.
-                    self.committed.store(expected, Ordering::Release);
-                    return Err(CommitError::Metadata(e));
-                }
-                self.storage.flush()?;
+                // From here on the root is published. A failure leaves it published but not
+                // durable; it is not rolled back, since a reader may already have seen it and a
+                // later writer may already have committed on top of it.
+                // Flush pages first: metadata must not reach disk before the pages it points to.
+                self.storage
+                    .flush()
+                    .map_err(|e| CommitError::NotDurable(format!("flushing node pages: {e}")))?;
+                MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, &metadata)
+                    .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
+                self.storage
+                    .flush()
+                    .map_err(|e| CommitError::NotDurable(format!("flushing metadata: {e}")))?;
                 // Publish the approximate entry count after durability.
                 self.size.store(new_meta.size, Ordering::Release);
                 // Reclamation of old nodes is deferred until after the new metadata is durable and
@@ -1672,6 +1701,13 @@ where
             ))?;
         self.epoch_mgr.add_reclaim_candidate(epoch, node_id);
         Ok(())
+    }
+
+    /// Installs a hook called with each new `txn_id` right after its CAS,
+    /// before the commit is made durable; for testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_after_publish_hook(&self, hook: Option<AfterPublishHook>) {
+        *self.after_publish_hook.lock().unwrap() = hook;
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1842,9 +1878,10 @@ mod tests {
         }
     }
 
-    // commit should abort if there is a storage failure and restore the tree state (metadata ptr)
+    // A metadata write failure after the CAS is not rolled back: readers may
+    // already see the new root.
     #[test]
-    fn commit_metadata_write_failure_is_abort() {
+    fn commit_metadata_write_failure_is_not_durable() {
         let storage = TestStorage::new(); // Reset the test storage state
         storage.inject_commit_failure(true);
         let test_harness = test_tree::<TestStorage>(storage, 128);
@@ -1859,17 +1896,19 @@ mod tests {
             size: 10,
         };
 
-        let md_before = tree.metadata(); // Ensure metadata is still valid
         let result = tree.try_commit(&base, staged);
-        assert!(result.is_err(), "Commit should fail due to storage failure");
-        let md_after = tree.metadata(); // Ensure metadata is still valid
+        assert!(
+            matches!(result, Err(CommitError::NotDurable(_))),
+            "{result:?}"
+        );
         assert_eq!(
-            md_before.root_node_id, md_after.root_node_id,
-            "Root node ID should not change on commit failure"
+            tree.metadata().root_node_id,
+            42,
+            "the publish stays visible"
         );
     }
 
-    // commit should publish data regardless of a storage flush failure
+    // A flush failure after the CAS leaves the root published and reports NotDurable.
     #[test]
     fn flush_failure_after_cas_keeps_published_state() {
         let storage = TestStorage::new(); // Reset the test storage state
@@ -1888,7 +1927,10 @@ mod tests {
 
         let md_before = tree.metadata(); // Ensure metadata is still valid
         let result = tree.try_commit(&base, staged);
-        assert!(result.is_err(), "Commit should fail due to flush failure");
+        assert!(
+            matches!(result, Err(CommitError::NotDurable(_))),
+            "{result:?}"
+        );
         let md_after = tree.metadata(); // Ensure metadata is still valid
         assert_ne!(
             md_before.root_node_id, md_after.root_node_id,

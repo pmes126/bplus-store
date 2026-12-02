@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::api::ApiError;
 use crate::bplustree::iterator::BPlusTreeIter;
 use crate::bplustree::transaction::{TxnStatus, WriteTransaction};
-use crate::bplustree::tree::SharedBPlusTree;
+use crate::bplustree::tree::{CommitError, SharedBPlusTree, TreeError};
 use crate::codec::kv::{KeyCodec, ValueCodec};
 use crate::database::gate::{WriteGate, WriteGuard};
 use crate::database::{self, Database};
@@ -45,8 +45,7 @@ impl Db {
     /// The directory must already exist. On first open the data file and
     /// manifest are created automatically.
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, ApiError> {
-        let db = database::open::<FilePageStorage, _>(dir)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let db = database::open::<FilePageStorage, _>(dir)?;
         Ok(Self {
             database: Arc::new(db),
         })
@@ -62,16 +61,12 @@ impl Db {
         let key_format = KeyFormat::Raw(RawFormat);
         let tree_meta = self
             .database
-            .create_tree(name, K::ENCODING, key_format, order, None)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        let open = self
-            .database
-            .open_tree(&tree_meta)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+            .create_tree(name, K::ENCODING, key_format, order, None)?;
+        let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
             tree_gate: open.gate,
-            _database: Arc::clone(&self.database),
+            database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -83,18 +78,12 @@ impl Db {
         K: KeyCodec,
         V: ValueCodec,
     {
-        let tree_meta = self
-            .database
-            .tree_meta_by_name(name)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        let open = self
-            .database
-            .open_tree(&tree_meta)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let tree_meta = self.database.tree_meta_by_name(name)?;
+        let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
             tree_gate: open.gate,
-            _database: Arc::clone(&self.database),
+            database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -119,13 +108,21 @@ impl Db {
     /// [`open_tree`](Self::open_tree) with `old_name` will fail and `new_name`
     /// must be used instead.
     pub fn rename_tree(&self, old_name: &str, new_name: &str) -> Result<(), ApiError> {
-        let meta = self
-            .database
-            .tree_meta_by_name(old_name)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let meta = self.database.tree_meta_by_name(old_name)?;
+        Ok(self.database.rename_tree(&meta.id, new_name)?)
+    }
+
+    /// Stops the database (fail-stop), for a client that hit an unrecoverable
+    /// error and wants every handle on every thread to stop.
+    ///
+    /// Afterwards every operation on every handle returns
+    /// [`ApiError::Poisoned`] with `reason`, and no freelist snapshot is
+    /// written at close. Writes in flight on other threads finish first:
+    /// once this returns, nothing more is written. Commits that already
+    /// returned are durable; reopening the database recovers them.
+    pub fn poison(&self, reason: &str) {
         self.database
-            .rename_tree(&meta.id, new_name)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+            .poison_and_wait(format!("poisoned by the client: {reason}"));
     }
 
     /// Removes a tree from the catalog.
@@ -133,13 +130,8 @@ impl Db {
     /// The deletion is recorded durably in the manifest log. After this call,
     /// [`open_tree`](Self::open_tree) with `name` will fail.
     pub fn drop_tree(&self, name: &str) -> Result<(), ApiError> {
-        let meta = self
-            .database
-            .tree_meta_by_name(name)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        self.database
-            .drop_tree(&meta.id)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+        let meta = self.database.tree_meta_by_name(name)?;
+        Ok(self.database.drop_tree(&meta.id)?)
     }
 
     /// Returns the names of all trees currently in the catalog.
@@ -162,13 +154,12 @@ impl Db {
     ///
     /// If other handles ([`Tree`]s) are still alive this returns
     /// [`ApiError::InUse`]: the database stays open, and closes when the last
-    /// of them is dropped.
+    /// of them is dropped. If the database is poisoned it closes without the
+    /// snapshot and returns [`ApiError::Poisoned`].
     pub fn close(self) -> Result<(), ApiError> {
         match Arc::try_unwrap(self.database) {
             Ok(database) => {
-                let result = database
-                    .checkpoint_freelist()
-                    .map_err(|e| ApiError::Internal(e.to_string()));
+                let result = database.checkpoint_freelist().map_err(ApiError::from);
                 database.skip_snapshot_on_drop();
                 result
             }
@@ -180,6 +171,13 @@ impl Db {
     /// written, even when the last handle goes. Committed data is already
     /// durable. The database (and its lock) is released once every [`Tree`]
     /// handle is dropped too, so tests can reopen the directory in-process.
+    /// Makes every later `fdatasync` fail; for testing only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn inject_flush_failure(&self) {
+        self.database.inject_flush_failure();
+    }
+
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn simulate_crash(self) {
@@ -199,8 +197,8 @@ where
 {
     inner: InnerTree,
     /// Keeps the database open (and its file lock held) while this handle
-    /// exists; never read.
-    _database: Arc<Database<FilePageStorage>>,
+    /// exists, and is poisoned through it after a fatal error.
+    database: Arc<Database<FilePageStorage>>,
     /// Shared by every handle to this tree; closed by `Db::drop_tree`.
     tree_gate: Arc<WriteGate>,
     _k: PhantomData<fn() -> K>,
@@ -215,15 +213,41 @@ where
     /// Enters the tree's write gate for one write; hold the returned guard
     /// until the write has committed. Fails once the tree is dropped.
     fn begin_write(&self) -> Result<WriteGuard<'_>, ApiError> {
-        Ok(self.tree_gate.enter()?)
+        self.database.check_poisoned()?;
+        self.tree_gate.enter().map_err(|_| self.closed_error())
     }
 
-    /// Fails if the tree has been dropped.
+    /// Fails if the database is poisoned or the tree has been dropped.
     fn check_open(&self) -> Result<(), ApiError> {
+        self.database.check_poisoned()?;
         if self.tree_gate.is_closed() {
-            return Err(ApiError::TreeDropped);
+            return Err(self.closed_error());
         }
         Ok(())
+    }
+
+    /// Why the gate is closed: `Db::poison` (which closes every gate), or
+    /// `drop_tree`.
+    fn closed_error(&self) -> ApiError {
+        match self.database.check_poisoned() {
+            Err(poisoned) => poisoned.into(),
+            Ok(()) => ApiError::TreeDropped,
+        }
+    }
+
+    /// Commits `txn`. A commit that published its root but could not make it
+    /// durable poisons the database (fail-stop).
+    fn commit(&self, mut txn: WriteTransaction) -> Result<(), ApiError> {
+        match txn.commit(&self.inner) {
+            Ok(TxnStatus::Committed) => Ok(()),
+            Ok(TxnStatus::Aborted) => Err(ApiError::TxnAborted),
+            Err(TreeError::Commit(CommitError::NotDurable(cause))) => {
+                self.database.poison(cause);
+                // Carries the first cause, which may be another thread's.
+                Err(self.database.check_poisoned().unwrap_err().into())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Inserts or replaces the value for `key`.
@@ -231,10 +255,7 @@ where
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.insert(key.encode(), value.encode());
-        match txn.commit(&self.inner)? {
-            TxnStatus::Committed => Ok(()),
-            TxnStatus::Aborted => Err(ApiError::TxnAborted),
-        }
+        self.commit(txn)
     }
 
     /// Returns the value for `key`, or `None` if the key is absent.
@@ -259,10 +280,7 @@ where
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.delete(key.encode());
-        match txn.commit(&self.inner)? {
-            TxnStatus::Committed => Ok(()),
-            TxnStatus::Aborted => Err(ApiError::TxnAborted),
-        }
+        self.commit(txn)
     }
 
     /// Starts a batched write transaction.
@@ -347,12 +365,9 @@ where
 
     /// Commits all staged operations. Returns `Err(ApiError::TxnAborted)` if
     /// the retry budget is exhausted.
-    pub fn commit(mut self) -> Result<(), ApiError> {
+    pub fn commit(self) -> Result<(), ApiError> {
         let _write = self.tree.begin_write()?;
-        match self.inner.commit(&self.tree.inner)? {
-            TxnStatus::Committed => Ok(()),
-            TxnStatus::Aborted => Err(ApiError::TxnAborted),
-        }
+        self.tree.commit(self.inner)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Write transaction for the B+ tree with optimistic concurrency control.
 
 use crate::bplustree::tree::{
-    BaseVersion, SharedBPlusTree, StagedMetadata, TransactionTracker, TreeError,
+    BaseVersion, CommitError, SharedBPlusTree, StagedMetadata, TransactionTracker, TreeError,
 };
 use crate::storage::{HasEpoch, NodeStorage, PageStorage};
 
@@ -146,6 +146,13 @@ impl WriteTransaction {
             };
 
             let res = tree.try_commit(&self.tree_base_version, staged_update);
+            match res {
+                Ok(()) | Err(CommitError::RebaseRequired) => {}
+                // Not a lost race: the root may already be published (NotDurable),
+                // so its staged pages are live and must not be freed, and nothing
+                // may be retried on top of it.
+                Err(e) => return Err(TreeError::Commit(e)),
+            }
             if res.is_ok() {
                 // Register reclaimed (old) pages for deferred freeing at the
                 // current epoch, then run a second reclamation pass so they
@@ -230,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_write_failure_aborts_before_publish() {
+    fn metadata_write_failure_after_publish_is_not_durable() {
         let storage = TestStorage::new();
         let h = test_tree::<TestStorage>(storage, 128);
         h.storage.inject_commit_failure(true);
@@ -249,18 +256,17 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(err, CommitError::Metadata(_)));
+        assert!(matches!(err, CommitError::NotDurable(_)), "{err}");
 
-        // No durable publish, no epoch advance. The data-page flush happens *before*
-        // the metadata write (durability ordering), so by the time the metadata write
-        // fails one flush has already occurred — those pages are harmless orphans.
+        // Not rolled back: a reader may already have seen the new root. The node
+        // pages were flushed before the metadata write; the metadata was not.
         let m = h.tree.metadata();
-        assert_eq!(m.root_node_id, 0);
+        assert_eq!(m.root_node_id, 2);
         assert_eq!(h.storage.flush_count(), 1);
     }
 
     #[test]
-    fn flush_failure_after_publish_keeps_state() {
+    fn flush_failure_after_publish_is_not_durable() {
         let storage = TestStorage::new();
         let h = test_tree::<TestStorage>(storage, 128);
         h.storage.inject_flush_failure(true);
@@ -279,9 +285,9 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(err, CommitError::Storage(_)));
+        assert!(matches!(err, CommitError::NotDurable(_)), "{err}");
 
-        // State already published
+        // Published, not rolled back
         let m = h.tree.metadata();
         assert_eq!(m.root_node_id, 7);
         assert_eq!(m.txn_id, 2);

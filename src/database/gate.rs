@@ -1,9 +1,10 @@
-//! Write gate: stops a tree's handles when the tree is dropped.
+//! Write gate: refuses new writes to a tree and waits for the in-flight ones.
 //!
 //! Every write to a tree enters the tree's gate for its duration. `drop_tree`
 //! closes the gate, which refuses new writes and waits until the in-flight
 //! ones have left, so no handle can write to the tree's pages afterwards.
-//! Reads only check [`is_closed`].
+//! `Db::poison` closes every tree's gate the same way. Reads only check
+//! [`is_closed`].
 //!
 //! [`is_closed`]: WriteGate::is_closed
 

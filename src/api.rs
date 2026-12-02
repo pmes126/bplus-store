@@ -58,12 +58,20 @@ pub enum ApiError {
     /// to the database were alive; it closes when the last one is dropped.
     #[error("database is still in use by other handles")]
     InUse,
+    /// The database stopped after a fatal error: a failed `fdatasync`, or a
+    /// call to [`Db::poison`](crate::api::Db::poison). Every operation on every
+    /// handle fails with this until the database is reopened, which recovers
+    /// the last durable state. Carries the original cause.
+    #[error("database poisoned: {0}")]
+    Poisoned(String),
 }
 
-/// The only gate is a tree's, closed by `drop_tree`.
-impl From<crate::database::gate::Closed> for ApiError {
-    fn from(_: crate::database::gate::Closed) -> Self {
-        ApiError::TreeDropped
+impl From<crate::database::DatabaseError> for ApiError {
+    fn from(e: crate::database::DatabaseError) -> Self {
+        match e {
+            crate::database::DatabaseError::Poisoned(cause) => ApiError::Poisoned(cause),
+            e => ApiError::Internal(e.to_string()),
+        }
     }
 }
 
