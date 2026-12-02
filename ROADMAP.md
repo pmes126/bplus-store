@@ -10,14 +10,17 @@ releases will not break.
 
 Both are 1.0 blockers.
 
-- [ ] **A failed fsync leaves an undurable commit visible.** The commit publishes
-  its root by CAS before flushing; if an `fdatasync` then fails, `try_commit`
-  returns `CommitError::Storage` but the new root stays published (asserted by
-  `flush_failure_after_cas_keeps_published_state`). The caller sees a failed
-  write that readers can see, later commits build on it, and after a restart it
-  may or may not exist. Retrying the fsync is unsafe: after a failure the kernel
-  may have dropped the dirty pages and still report a later fsync as successful
-  (PostgreSQL's "fsyncgate", 2018). Fix: fail-stop (below).
+- [ ] **Concurrent commits on one tree write metadata out of order.** The CAS
+  orders publication, but nothing orders the durability phase after it: a commit
+  delayed between its CAS and its metadata write (preemption, fsync wake-up order)
+  can overwrite slot `n % 2` after commit n+2, already acknowledged, wrote it.
+  Recovery then picks n+1 and the acknowledged commit is lost if a crash lands
+  before the slot is rewritten. Measured on btrfs (8 writers, one tree): up to
+  ~10% of metadata writes landed after a newer one in the same slot. Missed
+  because test databases are on tmpfs and the concurrent tests never reopen.
+  Test: `a_stalled_commit_does_not_overwrite_a_newer_commits_metadata`
+  (ignored). Fix: a per-tree guard that writes metadata only if newer than the
+  last write.
 - [ ] **The previous root page leaks on every commit.**
   `propagate_node_update` reclaims each replaced child but not the old root,
   and `write_and_propagate` does not reclaim the old leaf when it is the root.
@@ -69,15 +72,18 @@ the re-entrancy of the current registry (a per-thread depth).
 
 ## Path to 1.0
 
-- [ ] **Fail-stop on fatal errors.** On a failed `fdatasync`, or corruption found
-  at runtime (an undecodable node, and later a page checksum mismatch), the
-  database poisons itself: every operation returns `ApiError::Poisoned` until it
-  is reopened, which runs recovery. Implement by closing every tree's gate in the
-  open-tree registry. No flush API is needed: commits are durable when they
-  return, and recovery handles an abrupt exit.
-- [ ] **`Db::poison()`**: the same fail-stop, triggered by the client when it hits
-  an unrecoverable error and wants every handle, on every thread, to stop.
+- [ ] **Group commit.** One flusher batches the commits waiting for durability
+  into one `fdatasync` and gives all of them its result; it keeps the per-tree
+  "write only newer metadata" rule, writing the newest record per tree once per
+  batch. Fewer fsyncs under
+  concurrent writers, and it closes the fail-stop window: an `fdatasync`
+  overlapping a failing one can return `Ok`, since Linux reports a writeback
+  error once per open file (see ARCHITECTURE *Fail-stop*).
 
+- [ ] **Fail-stop on more fatal errors.** A failed commit fsync poisons the
+  database. Not yet: corruption found at runtime (needs per-page checksums to tell
+  it from a bug), and failed fsyncs of the manifest (`create_tree`, `rename_tree`,
+  `drop_tree`), whose next fsync is no more trustworthy.
 - [ ] **Per-page checksums**, verified by `PagedNodeStorage` on read. Node pages
   are currently unchecked; only the superblock, metadata, manifest records, and
   freelist snapshot carry CRCs.

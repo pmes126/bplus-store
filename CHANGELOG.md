@@ -9,6 +9,12 @@ Pre-1.0: minor versions may include breaking changes. See `ROADMAP.md` for the
 path to a stable 1.0.0.
 
 ## [Unreleased]
+### Added
+- **Fail-stop.** A commit whose `fdatasync` or metadata write fails poisons the
+  database: every operation on every handle returns `ApiError::Poisoned` until it
+  is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
+  same for the client and waits for in-flight writes.
+
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
@@ -29,6 +35,12 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Fixed
+- **Failed fsync after the commit's CAS.** `WriteTransaction` treated it as a
+  lost race: it queued the published root's pages for reuse, retried on top of
+  the undurable root, and reported `TxnAborted`. A failed metadata write was
+  rolled back although readers could already see the new root. Both now return
+  `CommitError::NotDurable` and poison the database; `CommitError::Metadata` is
+  removed. A failed `fdatasync` makes every later one on the file fail.
 - **Handles to the same tree lost writes.** Each `open_tree`/`create_tree` built a
   separate tree engine with its own committed root: handles did not see each
   other's writes, and a commit through one discarded the other's (four writers

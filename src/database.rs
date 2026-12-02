@@ -59,6 +59,8 @@ pub enum DatabaseError {
     Locked,
     #[error("database corruption: {0}")]
     Corruption(String),
+    #[error("database poisoned: {0}")]
+    Poisoned(String),
 }
 
 /// Page 0 is reserved for the superblock.
@@ -87,6 +89,9 @@ pub struct Database<S: PageStorage + Send + Sync + 'static> {
     /// shares its entry, so all of them see one committed root and their
     /// commits conflict through one CAS word.
     open_trees: Mutex<HashMap<TreeId, OpenTree<S>>>,
+    /// Set by [`poison`](Self::poison) to the first fatal error. Never cleared:
+    /// the database refuses every operation until it is reopened.
+    poisoned: std::sync::OnceLock<String>,
 }
 
 /// A tree open in this process: the engine shared by all of its handles, and
@@ -122,6 +127,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         order: u64,
         limits: Option<KeyLimits>,
     ) -> Result<TreeMeta, DatabaseError> {
+        self.check_poisoned()?;
         let id = self.alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.
@@ -212,6 +218,9 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     /// cannot be re-registered.
     pub fn open_tree(&self, tree_meta: &TreeMeta) -> Result<OpenTree<S>, DatabaseError> {
         let mut open = self.open_trees.lock().unwrap();
+        // Checked under the registry lock, which `poison` holds while setting
+        // the flag, so no tree opens after a poison.
+        self.check_poisoned()?;
         if let Some(existing) = open.get(&tree_meta.id) {
             return Ok(existing.clone());
         }
@@ -250,10 +259,56 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         Ok(entry)
     }
 
+    /// Stops the database after a fatal error (fail-stop): every later
+    /// operation on any handle fails with `cause` until the database is
+    /// reopened, which runs recovery. The first cause is kept.
+    ///
+    /// Does not wait, so it can be called from inside a write. Writes already
+    /// in flight cannot succeed after a failed fsync, since the flush failure
+    /// is sticky. No freelist snapshot is written at close: in-memory state may
+    /// be ahead of the disk, and the next open rebuilds the freelist from the
+    /// committed roots instead.
+    pub fn poison(&self, cause: String) {
+        // Under the registry lock, which `open_tree` checks the flag under, so
+        // no tree is opened after this.
+        let _open = self.open_trees.lock().unwrap();
+        let _ = self.poisoned.set(cause);
+        self.skip_snapshot_on_drop();
+    }
+
+    /// Like [`poison`](Self::poison), then closes every tree's gate, waiting
+    /// until no write is in flight, so nothing more is written once it
+    /// returns. Must not be called from inside a write.
+    pub fn poison_and_wait(&self, cause: String) {
+        self.poison(cause);
+        let gates: Vec<_> = self
+            .open_trees
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| Arc::clone(&t.gate))
+            .collect();
+        for gate in gates {
+            gate.close();
+        }
+    }
+
+    /// Fails with [`DatabaseError::Poisoned`], carrying the first cause, if the
+    /// database has been poisoned.
+    pub fn check_poisoned(&self) -> Result<(), DatabaseError> {
+        match self.poisoned.get() {
+            Some(cause) => Err(DatabaseError::Poisoned(cause.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// Writes the current freelist and next-page-id to a snapshot file.
     /// Called during graceful shutdown so that freed pages are restored on
     /// the next open.
     pub fn checkpoint_freelist(&self) -> Result<(), DatabaseError> {
+        // After a poison the in-memory freelist may list pages the durable
+        // roots still use; the next open must rebuild it instead.
+        self.check_poisoned()?;
         let freelist_path = self.base_path.join("freelist.snapshot");
         let freed = self.meta_storage.as_ref().get_freelist();
         let next_pid = self.meta_storage.as_ref().get_next_page_id();
@@ -322,6 +377,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
 
     /// Renames an existing tree, recording the change in the manifest.
     pub fn rename_tree(&self, id: &TreeId, new_name: &str) -> Result<(), DatabaseError> {
+        self.check_poisoned()?;
         {
             let cat = self.catalog.read().unwrap();
             if !cat.metas.contains_key(id) {
@@ -358,6 +414,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     ///    by a commit, so an iterator still open on the tree finishes safely.
     /// 5. Free its two metadata pages, which no reader uses.
     pub fn drop_tree(&self, id: &TreeId) -> Result<(), DatabaseError> {
+        self.check_poisoned()?;
         let tree_meta = {
             let cat = self.catalog.read().unwrap();
             cat.metas
@@ -435,6 +492,14 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .as_nanos();
         ts.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Database<crate::storage::file_page_storage::FilePageStorage> {
+    /// Makes every later data-file flush fail; for testing only.
+    pub(crate) fn inject_flush_failure(&self) {
+        self.meta_storage.inject_flush_failure();
     }
 }
 
@@ -606,6 +671,7 @@ where
         _lock_file: lock_file,
         snapshot_on_drop: AtomicBool::new(true),
         open_trees: Mutex::new(HashMap::new()),
+        poisoned: std::sync::OnceLock::new(),
     })
 }
 

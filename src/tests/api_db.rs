@@ -1618,3 +1618,278 @@ fn handles_share_a_tree_across_a_rename() {
     after.put(&2, &"two".to_string()).unwrap();
     assert_eq!(before.get(&2).unwrap().as_deref(), Some("two"));
 }
+
+// ---------------------------------------------------------------------------
+// Fail-stop: a commit that cannot be made durable must not be retried,
+// reported as success, or have its published pages freed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn failed_flush_after_publish_is_reported_and_frees_no_live_page() {
+    use crate::bplustree::transaction::WriteTransaction;
+    use crate::keyfmt::{KeyFormat, raw::RawFormat};
+    use crate::tree_spec::KeyEncodingId;
+
+    let dir = TempDir::new().unwrap();
+    let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
+    let meta = db
+        .create_tree(
+            "t",
+            KeyEncodingId::RawBytes,
+            KeyFormat::Raw(RawFormat),
+            64,
+            None,
+        )
+        .unwrap();
+    let tree = db.open_tree(&meta).unwrap().tree;
+    for i in 0..100u64 {
+        let mut txn = WriteTransaction::new(tree.clone());
+        txn.insert(i.to_be_bytes(), b"v");
+        txn.commit(&tree).unwrap();
+    }
+
+    db.inject_flush_failure();
+    let mut txn = WriteTransaction::new(tree.clone());
+    txn.insert(b"key", b"value");
+    let res = txn.commit(&tree);
+
+    // The new root was published before the flush failed. That is not a lost
+    // CAS race: it must be reported, not retried on top of or swallowed.
+    assert!(
+        res.is_err(),
+        "a failed fsync must not look like success or an abort"
+    );
+
+    // The published root is live; it must not be queued for reuse.
+    let root = tree.get_root_id();
+    let queued: Vec<u64> = tree
+        .epoch_mgr()
+        .get_deferred_pages()
+        .into_values()
+        .flatten()
+        .collect();
+    assert!(
+        !queued.contains(&root),
+        "published root {root} is queued for reclamation"
+    );
+    db.skip_snapshot_on_drop();
+}
+
+fn is_poisoned<T>(r: Result<T, crate::api::ApiError>) -> bool {
+    matches!(r, Err(crate::api::ApiError::Poisoned(_)))
+}
+
+#[test]
+fn failed_fsync_poisons_every_handle_and_reopen_recovers() {
+    let dir = TempDir::new().unwrap();
+    let v = "v".to_string();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 64).unwrap();
+        let b = db.create_tree::<u64, String>("b", 64).unwrap();
+        for i in 0..200u64 {
+            a.put(&i, &v).unwrap();
+            b.put(&i, &v).unwrap();
+        }
+
+        db.inject_flush_failure();
+        let err = a.put(&1000, &v).unwrap_err();
+        assert!(
+            matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("flushing node pages")),
+            "{err:?}"
+        );
+
+        // Every operation on every handle now fails, reads included: they
+        // would show state that may not be on disk.
+        assert!(is_poisoned(a.get(&1)));
+        assert!(is_poisoned(a.put(&1, &v)));
+        assert!(is_poisoned(b.get(&1)));
+        assert!(is_poisoned(b.delete(&1)));
+        assert!(is_poisoned(b.range(&0, &10).map(|_| ())));
+        let mut txn = b.txn();
+        txn.insert(&5000, &v);
+        assert!(is_poisoned(txn.commit()));
+        assert!(is_poisoned(db.open_tree::<u64, String>("a")));
+        assert!(is_poisoned(db.create_tree::<u64, String>("c", 64)));
+        assert!(is_poisoned(db.drop_tree("b")));
+        assert!(is_poisoned(db.rename_tree("b", "d")));
+        assert!(matches!(db.close(), Err(crate::api::ApiError::InUse)));
+    }
+    assert!(
+        !dir.path().join("freelist.snapshot").exists(),
+        "a poisoned database must not write a freelist snapshot"
+    );
+
+    // Reopen recovers the last durable state: every acknowledged write, and
+    // not the commit whose fsync failed.
+    let db = Db::open(dir.path()).unwrap();
+    let a = db.open_tree::<u64, String>("a").unwrap();
+    let b = db.open_tree::<u64, String>("b").unwrap();
+    for i in 0..200u64 {
+        assert_eq!(a.get(&i).unwrap().as_deref(), Some("v"));
+        assert_eq!(b.get(&i).unwrap().as_deref(), Some("v"));
+    }
+    assert_eq!(a.get(&1000).unwrap(), None);
+    a.put(&1000, &v).unwrap();
+    assert_eq!(a.get(&1000).unwrap().as_deref(), Some("v"));
+}
+
+#[test]
+fn client_poison_stops_handles_on_other_threads() {
+    let dir = TempDir::new().unwrap();
+    let v = "v".to_string();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut acknowledged = 0u64;
+            for i in 0.. {
+                match tree.put(&i, &"v".to_string()) {
+                    Ok(()) => acknowledged = i + 1,
+                    Err(e) => {
+                        assert!(
+                            matches!(&e, crate::api::ApiError::Poisoned(c) if c.contains("operator abort")),
+                            "{e:?}"
+                        );
+                        return acknowledged;
+                    }
+                }
+            }
+            unreachable!()
+        });
+        while db.list_trees().is_empty() {}
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        db.poison("operator abort");
+        let acknowledged = writer.join().unwrap();
+        assert!(acknowledged > 0);
+        assert!(is_poisoned(db.open_tree::<u64, String>("t")));
+
+        // The writer's handle is gone, so `db` is the last one: it closes
+        // without the snapshot.
+        assert!(is_poisoned(db.close()));
+        assert!(!dir.path().join("freelist.snapshot").exists());
+
+        let db = Db::open(dir.path()).unwrap();
+        let tree = db.open_tree::<u64, String>("t").unwrap();
+        for i in 0..acknowledged {
+            assert_eq!(tree.get(&i).unwrap().as_deref(), Some("v"), "key {i} lost");
+        }
+        tree.put(&u64::MAX, &v).unwrap();
+    }
+}
+
+#[test]
+fn close_after_a_poison_writes_no_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    tree.put(&1, &"v".to_string()).unwrap();
+    db.inject_flush_failure();
+    assert!(is_poisoned(tree.put(&2, &"v".to_string())));
+    drop(tree);
+
+    // The last handle: it closes, but must not persist a freelist that may
+    // list pages the durable root still uses.
+    assert!(is_poisoned(db.close()));
+    assert!(!dir.path().join("freelist.snapshot").exists());
+
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(tree.get(&1).unwrap().as_deref(), Some("v"));
+    assert_eq!(tree.get(&2).unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Durability ordering of concurrent commits on one tree
+// ---------------------------------------------------------------------------
+
+/// T1 publishes txn n and stalls before writing its metadata slot (n % 2).
+/// T2 (n+1, other slot) and T3 (n+2, T1's slot) then complete and are
+/// acknowledged. When T1 resumes, its older metadata must not replace T3's:
+/// after a reopen, every acknowledged commit must be there.
+#[test]
+#[ignore = "known bug: metadata slots written out of order (ROADMAP)"]
+fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
+    use crate::bplustree::transaction::WriteTransaction;
+    use crate::keyfmt::{KeyFormat, raw::RawFormat};
+    use crate::tree_spec::KeyEncodingId;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = TempDir::new().unwrap();
+    {
+        let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
+        let meta = db
+            .create_tree(
+                "t",
+                KeyEncodingId::RawBytes,
+                KeyFormat::Raw(RawFormat),
+                64,
+                None,
+            )
+            .unwrap();
+        let tree = db.open_tree(&meta).unwrap().tree;
+        let put = |key: &[u8]| {
+            let mut txn = WriteTransaction::new(tree.clone());
+            txn.insert(key, b"v");
+            txn.commit(&tree).unwrap();
+        };
+        put(b"base");
+
+        // Stall the commit with the next txn_id right after its CAS.
+        let stalled_txn =
+            crate::bplustree::packed_meta::PackedMeta::from_raw(tree.base_word()).txn_id() + 1;
+        // (arrived, released)
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let hook_state = Arc::clone(&state);
+        tree.set_after_publish_hook(Some(Arc::new(move |txn| {
+            if txn != stalled_txn {
+                return;
+            }
+            let (lock, cv) = &*hook_state;
+            let mut s = lock.lock().unwrap();
+            s.0 = true;
+            cv.notify_all();
+            while !s.1 {
+                s = cv.wait(s).unwrap();
+            }
+        })));
+
+        let t1 = {
+            let tree = tree.clone();
+            std::thread::spawn(move || {
+                let mut txn = WriteTransaction::new(tree.clone());
+                txn.insert(b"t1", b"v");
+                txn.commit(&tree).unwrap();
+            })
+        };
+        {
+            let (lock, cv) = &*state;
+            let mut s = lock.lock().unwrap();
+            while !s.0 {
+                s = cv.wait(s).unwrap();
+            }
+        }
+
+        put(b"t2"); // txn n+1, the other slot
+        put(b"t3"); // txn n+2, T1's slot: acknowledged
+
+        {
+            let (lock, cv) = &*state;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap();
+        tree.set_after_publish_hook(None);
+    }
+
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.open_tree::<Vec<u8>, Vec<u8>>("t").unwrap();
+    for key in [&b"base"[..], b"t1", b"t2", b"t3"] {
+        assert!(
+            tree.get(&key.to_vec()).unwrap().is_some(),
+            "acknowledged key {:?} lost after reopen",
+            String::from_utf8_lossy(key)
+        );
+    }
+}

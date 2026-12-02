@@ -26,12 +26,41 @@ pub struct FilePageStorage {
     pub freed_pages: Mutex<Vec<u64>>,
     /// Monotonically increasing counter for allocating new page IDs.
     pub next_page_id: AtomicU64,
+    /// Set once an `fdatasync` fails; every later `flush` then fails too.
+    /// After a failed `fdatasync` the kernel may have dropped the dirty pages
+    /// and can report a later one as successful, so success can no longer be
+    /// trusted for this file.
+    ///
+    /// Flushes are not serialised, so writers on different trees never wait
+    /// for each other. The cost: Linux reports a writeback error once per open
+    /// file, so an `fdatasync` overlapping the failing one may return `Ok`;
+    /// that is a false success only if its own pages were in the failed
+    /// writeback. Group commit (one flusher per batch) would close this.
+    flush_failed: std::sync::atomic::AtomicBool,
 }
 
 impl FilePageStorage {
     /// Flushes data pages to disk without flushing file metadata.
+    ///
+    /// Fails permanently after the first failure (see `flush_failed`).
     pub fn flush(&self) -> Result<(), std::io::Error> {
-        self.file.sync_data()
+        if self.flush_failed.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(
+                "an earlier fdatasync on this file failed",
+            ));
+        }
+        let result = self.file.sync_data();
+        if result.is_err() {
+            self.flush_failed.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Makes every later `flush` fail, as after a failed `fdatasync`; for
+    /// testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn inject_flush_failure(&self) {
+        self.flush_failed.store(true, Ordering::SeqCst);
     }
 
     /// Flushes data to disk and closes the storage file.
@@ -64,6 +93,7 @@ impl PageStorage for FilePageStorage {
             file: Arc::new(file),
             freed_pages: Mutex::new(Vec::new()),
             next_page_id: AtomicU64::new(INITIAL_PAGE_ID as u64),
+            flush_failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

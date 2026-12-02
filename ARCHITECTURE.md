@@ -287,6 +287,7 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 3. CAS the committed word (SeqCst).
    ├─ success: fdatasync node pages → write metadata slot txn_id % 2 → fdatasync
    │           → advance epoch → reclaim pages no reader can see
+   │           (any failure here: CommitError::NotDurable, see Fail-stop)
    └─ failure: retire speculative pages at epoch 0 → CommitError::RebaseRequired;
                WriteTransaction retries from the new root (MAX_COMMIT_RETRIES = 10)
 ```
@@ -306,6 +307,36 @@ The second `fdatasync` makes the commit durable. A crash before it leaves the pr
 commit, or the new one if its metadata reached disk intact. Pages written for a commit that
 did not become durable are unreachable and are returned to the freelist by the rebuild on
 the next open.
+
+### Fail-stop
+
+A failure after the CAS (either `fdatasync` or the metadata write) leaves a root that
+readers may already see but that may not survive a restart. It cannot be rolled back
+(a reader may have seen it, another commit may build on it) and the `fdatasync` cannot be
+retried: after a failure the kernel may drop the dirty pages and report a later
+`fdatasync` as successful (PostgreSQL "fsyncgate", 2018). So:
+
+- `try_commit` returns `CommitError::NotDurable`. `WriteTransaction` retries only on
+  `RebaseRequired`; any other error is returned without freeing the staged pages, which
+  the published root may reference.
+- `FilePageStorage::flush` fails permanently after its first failure, so a commit in
+  flight on another tree cannot report success once the flag is set. Flushes are not
+  serialised, to keep writers on different trees independent; the cost is a window:
+  Linux reports a writeback error once per open file, so an `fdatasync` overlapping the
+  failing one can return `Ok`, falsely if its own pages were in the failed writeback.
+  Group commit closes it (all waiters share one `fdatasync` and its result).
+- The API poisons the database (`Database::poison`): it stores the cause, and
+  `checkpoint_freelist` then refuses (from `Drop` and from `Db::close` alike), since the
+  in-memory freelist may list pages the durable roots still use. Every
+  operation on every handle checks the flag and returns `ApiError::Poisoned`; `open_tree`
+  checks it under the registry lock that `poison` holds, so no tree opens afterwards.
+  `poison` does not wait: the caller is itself inside a write, and in-flight writes on
+  other trees fail at the sticky flush. Reopening runs recovery from the last durable
+  metadata.
+- `Db::poison` sets the same flag, then closes every tree's gate, waiting for in-flight
+  writes. The gate's closed bit and in-flight count share one word, so a write either
+  is counted before the close (and waited for) or sees it closed; a flag plus a separate
+  counter would let a write slip in after the wait.
 
 ---
 
@@ -436,7 +467,7 @@ returns `ApiError::InUse` and the database closes with the remaining handles.
 
 A tree's `WriteGate` (one `AtomicU64`: closed bit plus in-flight count, and a condition
 variable) is the only gate. Writes hold it for the whole commit; `drop_tree` closes it and
-waits for the in-flight count to drain.
+waits for the in-flight count to drain. `Db::poison` closes every tree's gate.
 
 ---
 
@@ -478,6 +509,7 @@ build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and
 | Reader's pages freed under it | `pin()` read the epoch, then registered; a reclaim could run in between | load and register under one lock |
 | Nested pin unregisters the outer reader (reproduced: a same-thread `put` inside a 3,000-key scan returned a post-snapshot value; the scan stopped after 72 keys) | one registry entry per thread; the inner pin overwrote it and the inner guard removed it | internal `*_inner` methods stopped pinning; then the registry became re-entrant (per-thread depth, oldest epoch kept) |
 | `WriteTransaction::commit` read freed pages | the replay walked the tree without a guard | pin for the replay, unpin before `try_commit` |
+| Failed fsync: published pages freed, error hidden as `TxnAborted` | `WriteTransaction` treated every commit error as a lost CAS race: it queued the published root's pages for reuse and retried on top of it | retry only on `RebaseRequired`; fail-stop on `NotDurable` |
 | Lost keys under concurrent writers (1–5 per 500-key round) | ABA: `AtomicPtr<Metadata>` CAS matched a reused heap address | CAS on a packed `AtomicU128` with a monotonic `txn_id` |
 
 ---
