@@ -138,6 +138,25 @@ pages, key encoding and format, order, and a cached root/height/size). It exists
 memory and is rebuilt on open by replaying the manifest, then reconciled with each tree's
 metadata slots, which are authoritative for root, height, and size.
 
+### Open trees
+
+`Database` keeps a registry `TreeId → OpenTree`: one `SharedBPlusTree` (and so one
+committed root) and one per-tree `WriteGate`. `open_tree` and `create_tree` return handles
+to the existing entry, so every handle to a tree sees one root and commits through one CAS
+word. Registration checks the catalog under the registry lock, which `drop_tree` also holds
+while removing a tree, so a tree being dropped cannot be re-registered.
+
+### Dropping a tree
+
+1. Close the tree's gate and wait for its in-flight writes; later operations on its handles
+   return `ApiError::TreeDropped`.
+2. Append `DeleteTree` to the manifest and fsync.
+3. Remove the tree from the catalog and the registry.
+4. Retire its node pages through the epoch manager, like pages replaced by a commit, so an
+   iterator already open on the tree reads its snapshot to the end.
+5. Free its two metadata pages (only the tree's own commits write them, and its gate is
+   closed).
+
 A log instead of a catalog page: appends are atomic without double-buffering a page, the
 number of trees is not bounded by a page, and renames and deletes are small appends. Open
 time grows with the number of records; a compaction into a single checkpoint record would

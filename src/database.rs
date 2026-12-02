@@ -15,7 +15,7 @@ pub mod superblock;
 use crate::bplustree::NodeView;
 use crate::bplustree::tree::{BPlusTree, SharedBPlusTree};
 use crate::database::catalog::{Catalog, TreeMeta};
-use crate::database::gate::Lifecycle;
+use crate::database::gate::{Lifecycle, WriteGate};
 use crate::database::manifest::ManifestRec;
 use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
@@ -33,6 +33,7 @@ use crate::storage::paged_node_storage::PagedNodeStorage;
 use crate::storage::{NodeStorage, PageStorage};
 use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -78,6 +79,28 @@ pub struct Database<S: PageStorage + Send + Sync + 'static> {
     /// Write gate and exclusive lock file, shared with every `Tree` handle so
     /// that the lock outlives the `Database` while handles exist.
     lifecycle: Arc<Lifecycle>,
+    /// Trees opened in this process, one entry per tree. Every handle to a tree
+    /// shares its entry, so all of them see one committed root and their
+    /// commits conflict through one CAS word.
+    open_trees: Mutex<HashMap<TreeId, OpenTree<S>>>,
+}
+
+/// A tree open in this process: the engine shared by all of its handles, and
+/// the gate `drop_tree` closes to stop them.
+pub struct OpenTree<S: PageStorage + Send + Sync + 'static> {
+    /// The tree engine, shared by every handle.
+    pub tree: SharedBPlusTree<PagedNodeStorage<S>, S>,
+    /// Closed when the tree is dropped; handles then refuse operations.
+    pub gate: Arc<WriteGate>,
+}
+
+impl<S: PageStorage + Send + Sync + 'static> Clone for OpenTree<S> {
+    fn clone(&self) -> Self {
+        Self {
+            tree: self.tree.clone(),
+            gate: Arc::clone(&self.gate),
+        }
+    }
 }
 
 impl<S: PageStorage + Send + Sync + 'static> Database<S> {
@@ -168,30 +191,36 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .ok_or_else(|| DatabaseError::NotFound("tree not found after create".into()))
     }
 
-    /// Looks up a tree by ID and returns its catalog metadata.
-    pub fn open_tree(&self, id: &TreeId) -> Result<TreeMeta, DatabaseError> {
-        let cat = self.catalog.read().unwrap();
-        cat.get_by_id(id)
-            .cloned()
-            .ok_or_else(|| DatabaseError::NotFound("tree not found".into()))
-    }
-
     /// Looks up a tree by name and returns its catalog metadata.
-    pub fn describe_tree(&self, name: &str) -> Result<TreeMeta, DatabaseError> {
+    pub fn tree_meta_by_name(&self, name: &str) -> Result<TreeMeta, DatabaseError> {
         let cat = self.catalog.read().unwrap();
         cat.get_by_name(name)
             .cloned()
             .ok_or_else(|| DatabaseError::NotFound(format!("tree {name:?} not found")))
     }
 
-    /// Builds a [`SharedBPlusTree`] backed by this database's storage.
+    /// Returns the live, shared state of a tree in the catalog, opening it on
+    /// first use.
     ///
-    /// Storage is shared via `Arc`, so the returned tree is independently owned
-    /// and can outlive the borrow on `&self`.
-    pub fn bind_tree(
-        &self,
-        tree_meta: &TreeMeta,
-    ) -> Result<SharedBPlusTree<PagedNodeStorage<S>, S>, DatabaseError> {
+    /// Every handle to a tree gets the same `OpenTree`, so all of them see one
+    /// committed root. The catalog check runs under the registry lock, which
+    /// `drop_tree` also holds while removing a tree, so a tree being dropped
+    /// cannot be re-registered.
+    pub fn open_tree(&self, tree_meta: &TreeMeta) -> Result<OpenTree<S>, DatabaseError> {
+        let mut open = self.open_trees.lock().unwrap();
+        if let Some(existing) = open.get(&tree_meta.id) {
+            return Ok(existing.clone());
+        }
+        if !self
+            .catalog
+            .read()
+            .unwrap()
+            .metas
+            .contains_key(&tree_meta.id)
+        {
+            return Err(DatabaseError::NotFound("tree not found".into()));
+        }
+
         let meta = MetadataManager::read_active_meta(
             self.meta_storage.as_ref(),
             tree_meta.meta_a,
@@ -209,8 +238,12 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             tree_meta.key_encoding,
             Arc::clone(&self.epoch_mgr),
         );
-
-        Ok(SharedBPlusTree::new(bpt))
+        let entry = OpenTree {
+            tree: SharedBPlusTree::new(bpt),
+            gate: Arc::new(WriteGate::new()),
+        };
+        open.insert(tree_meta.id, entry.clone());
+        Ok(entry)
     }
 
     /// Writes the current freelist and next-page-id to a snapshot file.
@@ -316,13 +349,18 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         Ok(())
     }
 
-    /// Removes a tree from the catalog, records the deletion in the manifest,
-    /// and frees all of the tree's pages (nodes + metadata slots).
+    /// Removes a tree: records the deletion in the manifest, stops its handles,
+    /// and releases its pages.
     ///
-    /// Any existing [`SharedBPlusTree`] handles to this tree become invalid
-    /// after this call — using them is a caller bug.
+    /// 1. Close the tree's gate and wait for its in-flight writes. Later
+    ///    operations on its handles fail, so none can write to its pages again.
+    /// 2. Record the deletion in the manifest.
+    /// 3. Remove it from the catalog and the registry (under the registry lock,
+    ///    so a concurrent `open_tree` cannot re-register it).
+    /// 4. Retire its node pages through the epoch manager, like pages replaced
+    ///    by a commit, so an iterator still open on the tree finishes safely.
+    /// 5. Free its two metadata pages, which no reader uses.
     pub fn drop_tree(&self, id: &TreeId) -> Result<(), DatabaseError> {
-        // Capture tree metadata before removing from catalog.
         let tree_meta = {
             let cat = self.catalog.read().unwrap();
             cat.metas
@@ -331,17 +369,32 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 .ok_or_else(|| DatabaseError::NotFound("tree not found".into()))?
         };
 
+        let gate = self
+            .open_trees
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|open| Arc::clone(&open.gate));
+        if let Some(gate) = gate {
+            gate.close();
+        }
+
         let mut w = self.manifest.lock().unwrap();
         let seq = w.append(ManifestRec::DeleteTree { seq: 0, id: *id })?;
         w.fsync()?;
         drop(w);
 
-        let mut cat = self.catalog.write().unwrap();
-        cat.replay_record(&ManifestRec::DeleteTree { seq, id: *id });
-        drop(cat);
+        {
+            let mut open = self.open_trees.lock().unwrap();
+            self.catalog
+                .write()
+                .unwrap()
+                .replay_record(&ManifestRec::DeleteTree { seq, id: *id });
+            open.remove(id);
+        }
 
-        // Read the committed root from the metadata page (the catalog's
-        // root_id may be stale — it's only reconciled on database open).
+        // With the gate drained, the durable metadata holds the last committed
+        // root.
         let committed_root = MetadataManager::read_active_meta(
             self.meta_storage.as_ref(),
             tree_meta.meta_a,
@@ -350,17 +403,17 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         .map(|m| m.root_node_id)
         .unwrap_or(tree_meta.root_id);
 
-        // Free all node pages via the node storage (also evicts from cache).
         let node_pages = collect_tree_pages(self.node_storage.as_ref(), committed_root)?;
+        let retire_epoch = self.epoch_mgr.advance();
         for page_id in node_pages {
-            // Ignore errors from individual frees — best effort.
-            let _ = self.node_storage.free_node(page_id);
+            self.epoch_mgr.add_reclaim_candidate(retire_epoch, page_id);
+        }
+        for page_id in self.epoch_mgr.reclaim(self.epoch_mgr.oldest_active()) {
+            self.node_storage.free_node(page_id)?;
         }
 
-        // Free the two metadata slot pages (not in the node cache).
-        let _ = self.meta_storage.free_page(tree_meta.meta_a);
-        let _ = self.meta_storage.free_page(tree_meta.meta_b);
-
+        self.meta_storage.free_page(tree_meta.meta_a)?;
+        self.meta_storage.free_page(tree_meta.meta_b)?;
         Ok(())
     }
 
@@ -539,6 +592,7 @@ where
         format_version,
         base_path: base.to_path_buf(),
         lifecycle: Arc::new(Lifecycle::new(lock_file)),
+        open_trees: Mutex::new(HashMap::new()),
     })
 }
 

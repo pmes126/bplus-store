@@ -24,6 +24,17 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Fixed
+- **Handles to the same tree lost writes.** Each `open_tree`/`create_tree` built a
+  separate tree engine with its own committed root: handles did not see each
+  other's writes, and a commit through one discarded the other's (four writers
+  with their own handles kept 205 of 800 puts). The database now shares one
+  engine per tree among all its handles.
+- **`drop_tree` with live handles.** It freed the tree's pages, including its
+  metadata pages, immediately; a surviving handle could write metadata into pages
+  that now belonged to another tree, and an open iterator could read reused
+  pages. `drop_tree` now waits for the tree's in-flight writes, makes its handles
+  return `ApiError::TreeDropped`, and retires its pages through the epoch
+  manager.
 - **Page reuse after an unclean shutdown.** The allocator restarted from page 16
   or from a stale freelist snapshot and could overwrite live pages. On open the
   high-water mark is now at least the data file length; the snapshot is used
@@ -46,7 +57,7 @@ path to a stable 1.0.0.
   skipping them.
 
 ### Added
-- `ApiError::Closed`.
+- `ApiError::Closed`, `ApiError::TreeDropped`.
 - `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
 - `loom-model` crate modelling the commit publish protocol (branch
   `CASPtrPlusGeneration`, not yet on `main`).

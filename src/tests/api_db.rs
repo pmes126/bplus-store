@@ -1387,3 +1387,217 @@ fn iterator_snapshot_survives_a_lookup_in_another_tree() {
         assert_eq!(expected, 3000, "the iteration must visit every key");
     });
 }
+
+// ---------------------------------------------------------------------------
+// Shared tree handles: every handle to a tree must share one committed root
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_handles_to_one_tree_see_and_keep_each_others_writes() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("t", 64).unwrap();
+        let b = db.open_tree::<u64, String>("t").unwrap();
+        a.put(&1, &"from-a".to_string()).unwrap();
+        assert_eq!(
+            b.get(&1).unwrap().as_deref(),
+            Some("from-a"),
+            "b sees a's write"
+        );
+        b.put(&2, &"from-b".to_string()).unwrap();
+        assert_eq!(
+            a.get(&2).unwrap().as_deref(),
+            Some("from-b"),
+            "a sees b's write"
+        );
+        assert_eq!(a.len(), 2);
+        drop((a, b));
+        db.close().unwrap();
+    }
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(
+        t.get(&1).unwrap().as_deref(),
+        Some("from-a"),
+        "a's write survives reopen"
+    );
+    assert_eq!(
+        t.get(&2).unwrap().as_deref(),
+        Some("from-b"),
+        "b's write survives reopen"
+    );
+}
+
+#[test]
+fn concurrent_writers_with_their_own_handles_lose_nothing() {
+    let dir = TempDir::new().unwrap();
+    let db = std::sync::Arc::new(Db::open(dir.path()).unwrap());
+    db.create_tree::<u64, String>("t", 64).unwrap();
+    let writers: Vec<_> = (0..4u64)
+        .map(|w| {
+            let db = std::sync::Arc::clone(&db);
+            std::thread::spawn(move || {
+                let t = db.open_tree::<u64, String>("t").unwrap(); // own handle
+                let mut aborted = 0u64;
+                for i in 0..200u64 {
+                    // Handles now share one root, so concurrent commits really
+                    // conflict; a commit that exhausts its retries reports
+                    // TxnAborted and the caller retries it.
+                    loop {
+                        match t.put(&(w * 1000 + i), &format!("w{w}-{i}")) {
+                            Ok(()) => break,
+                            Err(crate::api::ApiError::TxnAborted) => aborted += 1,
+                            Err(e) => panic!("unexpected error: {e}"),
+                        }
+                    }
+                }
+                aborted
+            })
+        })
+        .collect();
+    let aborted: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+    println!("commits aborted after exhausting retries: {aborted} of 800 puts");
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let all: Vec<_> = t.range_from(&0).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(all.len(), 800, "every write from every handle must survive");
+}
+
+#[test]
+fn a_dropped_trees_handle_cannot_damage_another_tree() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let doomed = db.create_tree::<u64, String>("doomed", 16).unwrap();
+        for i in 0..300u64 {
+            doomed.put(&i, &format!("d{i}")).unwrap();
+        }
+        db.drop_tree("doomed").unwrap();
+
+        // The dropped tree's pages, including its metadata pages, are free
+        // now; a new tree's writes reuse them.
+        let victim = db.create_tree::<u64, String>("victim", 16).unwrap();
+        for i in 0..300u64 {
+            victim.put(&i, &format!("v{i}")).unwrap();
+        }
+
+        // A surviving handle to the dropped tree must be refused, not write
+        // its metadata into pages that now belong to `victim`.
+        assert!(is_dropped(doomed.put(&9999, &"stale".to_string())));
+        assert!(is_dropped(doomed.get(&0)));
+
+        for i in 0..300u64 {
+            assert_eq!(
+                victim.get(&i).unwrap().as_deref(),
+                Some(format!("v{i}").as_str())
+            );
+        }
+        drop((doomed, victim));
+        db.close().unwrap();
+    }
+    let db = Db::open(dir.path()).unwrap();
+    let victim = db.open_tree::<u64, String>("victim").unwrap();
+    let all: Vec<_> = victim
+        .range_from(&0)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(all.len(), 300, "victim intact after reopen");
+}
+
+fn is_dropped<T: std::fmt::Debug>(r: Result<T, crate::api::ApiError>) -> bool {
+    matches!(r, Err(crate::api::ApiError::TreeDropped))
+}
+
+#[test]
+fn every_operation_on_a_dropped_tree_fails() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    let other = db.open_tree::<u64, String>("t").unwrap();
+    tree.put(&1, &"one".to_string()).unwrap();
+    let mut staged = tree.txn();
+    staged.insert(&2, &"two".to_string());
+
+    db.drop_tree("t").unwrap();
+
+    for handle in [&tree, &other] {
+        assert!(is_dropped(handle.put(&3, &"three".to_string())));
+        assert!(is_dropped(handle.delete(&1)));
+        assert!(is_dropped(handle.get(&1)));
+        assert!(is_dropped(handle.contains_key(&1)));
+        assert!(is_dropped(handle.range(&0, &10).map(|_| ())));
+        assert!(is_dropped(handle.range_from(&0).map(|_| ())));
+    }
+    assert!(is_dropped(staged.commit()));
+    assert!(
+        db.open_tree::<u64, String>("t").is_err(),
+        "the name is gone"
+    );
+}
+
+#[test]
+fn iterator_opened_before_drop_tree_reads_its_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    with_deadline(60, move || {
+        let db = Db::open(&path).unwrap();
+        let doomed = db.create_tree::<u64, String>("doomed", 16).unwrap();
+        let other = db.create_tree::<u64, String>("other", 16).unwrap();
+        for i in 0..2000u64 {
+            doomed.put(&i, &format!("d{i}")).unwrap();
+        }
+        let mut iter = doomed.range(&0, &2000).unwrap();
+        assert_eq!(iter.next().unwrap().unwrap(), (0, "d0".to_string()));
+
+        db.drop_tree("doomed").unwrap();
+        // Commits elsewhere reclaim and reuse freed pages; the dropped tree's
+        // pages must stay intact while the iterator is open.
+        for i in 0..2000u64 {
+            other.put(&i, &format!("o{i}")).unwrap();
+        }
+
+        let mut expected = 1u64;
+        for entry in iter {
+            let (k, v) = entry.unwrap();
+            assert_eq!((k, v), (expected, format!("d{expected}")));
+            expected += 1;
+        }
+        assert_eq!(expected, 2000, "the iterator reads its whole snapshot");
+    });
+}
+
+#[test]
+fn a_tree_recreated_under_a_dropped_name_is_independent() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let old = db.create_tree::<u64, String>("t", 64).unwrap();
+    old.put(&1, &"old".to_string()).unwrap();
+    db.drop_tree("t").unwrap();
+
+    let new = db.create_tree::<u64, String>("t", 64).unwrap();
+    assert_eq!(new.get(&1).unwrap(), None, "the new tree starts empty");
+    new.put(&2, &"new".to_string()).unwrap();
+    assert!(is_dropped(old.get(&2)), "the old handle stays dropped");
+    assert_eq!(
+        db.open_tree::<u64, String>("t")
+            .unwrap()
+            .get(&2)
+            .unwrap()
+            .as_deref(),
+        Some("new")
+    );
+}
+
+#[test]
+fn handles_share_a_tree_across_a_rename() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let before = db.create_tree::<u64, String>("old", 64).unwrap();
+    db.rename_tree("old", "new").unwrap();
+    let after = db.open_tree::<u64, String>("new").unwrap();
+    before.put(&1, &"one".to_string()).unwrap();
+    assert_eq!(after.get(&1).unwrap().as_deref(), Some("one"));
+    after.put(&2, &"two".to_string()).unwrap();
+    assert_eq!(before.get(&2).unwrap().as_deref(), Some("two"));
+}

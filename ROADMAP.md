@@ -8,21 +8,8 @@ releases will not break.
 
 ## Known bugs
 
-All are 1.0 blockers.
+A 1.0 blocker.
 
-- [ ] **Two handles to the same tree lose writes.** Each `open_tree` /
-  `create_tree` builds a separate `BPlusTree` with its own committed root, so
-  handles don't see each other's writes and a commit through one discards the
-  other's. Reproduced single-threaded: after `a.put(1)` and `b.put(2)` on two
-  handles of one tree, only key 2 survives a reopen. Fix: the `Database` keeps a
-  registry `TreeId → shared tree state` (one `BPlusTree` plus a per-tree
-  `WriteGate`), and every handle to a tree shares it.
-- [ ] **`drop_tree` leaves live handles able to write.** It frees the tree's pages,
-  including its metadata pages, immediately. A handle that still exists writes
-  metadata to those page IDs, which may now belong to another tree, corrupting
-  it. Fix, on top of the registry: close the tree's gate (waiting for its
-  in-flight writes) so later operations return an error, then retire its pages
-  through the epoch manager so open iterators finish safely.
 - [ ] **The previous root page leaks on every commit.**
   `propagate_node_update` reclaims each replaced child but not the old root,
   and `write_and_propagate` does not reclaim the old leaf when it is the root.
@@ -64,6 +51,10 @@ the re-entrancy of the current registry (a per-thread depth).
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
 - **`KeyLimits` is stored but not enforced** (`database/catalog.rs`).
 - **No format migration.** A different `SUPERBLOCK_VERSION` is rejected on open.
+- **Commits on one hot tree can exhaust their retries.** Writers to the same
+  tree that collide retry up to 10 times, then return `ApiError::TxnAborted`
+  (about 2 in 800 puts with four writers on one tree). Backoff between retries
+  would reduce this.
 - **Module cycles.** `storage`, `bplustree`, and `database` import from each other
   (`NodeId`/`NodeView` live in `bplustree`, `Metadata` in `database`). Move them to
   lower modules, as was done for `tree_spec`.
