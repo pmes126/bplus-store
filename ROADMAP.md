@@ -8,19 +8,8 @@ releases will not break.
 
 ## Known bugs
 
-Both are 1.0 blockers.
+A 1.0 blocker.
 
-- [ ] **Concurrent commits on one tree write metadata out of order.** The CAS
-  orders publication, but nothing orders the durability phase after it: a commit
-  delayed between its CAS and its metadata write (preemption, fsync wake-up order)
-  can overwrite slot `n % 2` after commit n+2, already acknowledged, wrote it.
-  Recovery then picks n+1 and the acknowledged commit is lost if a crash lands
-  before the slot is rewritten. Measured on btrfs (8 writers, one tree): up to
-  ~10% of metadata writes landed after a newer one in the same slot. Missed
-  because test databases are on tmpfs and the concurrent tests never reopen.
-  Test: `a_stalled_commit_does_not_overwrite_a_newer_commits_metadata`
-  (ignored). Fix: a per-tree guard that writes metadata only if newer than the
-  last write.
 - [ ] **The previous root page leaks on every commit.**
   `propagate_node_update` reclaims each replaced child but not the old root,
   and `write_and_propagate` does not reclaim the old leaf when it is the root.

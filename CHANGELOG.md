@@ -35,6 +35,15 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Fixed
+- **Concurrent commits on one tree could lose an acknowledged commit.** The
+  CAS orders publication but not the durability phase: a commit delayed after
+  its CAS could write slot `txn_id % 2` after a newer commit, already
+  acknowledged, wrote the same slot; a crash before the slot was rewritten
+  recovered the older state. Measured on btrfs with 8 writers on one tree: up to
+  ~10% of metadata writes landed after a newer one in the same slot. A per-tree
+  guard now writes metadata only if newer than the last write, alternating
+  slots per write, and publishes `len()` with it (it could also go backwards).
+  The on-disk format is unchanged.
 - **Failed fsync after the commit's CAS.** `WriteTransaction` treated it as a
   lost race: it queued the published root's pages for reuse, retried on top of
   the undurable root, and reported `TxnAborted`. A failed metadata write was

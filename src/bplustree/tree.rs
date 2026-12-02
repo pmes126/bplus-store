@@ -220,13 +220,25 @@ where
     committed: AtomicU128,
     /// Branching factor / order — constant for the life of the tree.
     order: u64,
-    /// Approximate entry count. Published after durability; eventually-consistent
-    /// with respect to the root swap (the field is documented approximate).
+    /// Approximate entry count, published by the newest commit to write its
+    /// metadata (see `meta_writes`).
     size: AtomicU64,
+    /// Orders the metadata writes of this tree's commits. The CAS orders
+    /// publication, but commits make themselves durable concurrently, so an
+    /// older commit can reach its metadata write after a newer one. Held only
+    /// for that write (one page into the page cache), never across an fsync.
+    meta_writes: std::sync::Mutex<MetaWrites>,
     /// Called with the new `txn_id` right after a successful CAS, before the
     /// commit is made durable; lets tests stall a commit there.
     #[cfg(any(test, feature = "testing"))]
     after_publish_hook: std::sync::Mutex<Option<AfterPublishHook>>,
+}
+
+/// The last metadata write of a tree: its `txn_id` and the slot it went to.
+#[derive(Debug, Clone, Copy)]
+struct MetaWrites {
+    txn_id: u64,
+    slot: u64,
 }
 
 /// See `BPlusTree::after_publish_hook`.
@@ -551,6 +563,9 @@ where
     ///
     /// Unlike [`new`], `open` does not initialise a root node, making it safe to call when
     /// reopening a previously persisted tree after a crash or restart.
+    ///
+    /// `active_slot` is the metadata slot `meta` was read from; the next
+    /// commit writes the other one.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         storage: Arc<S>,
@@ -558,6 +573,7 @@ where
         meta: Metadata,
         meta_a: u64,
         meta_b: u64,
+        active_slot: u64,
         key_format: KeyFormat,
         key_encoding: KeyEncodingId,
         epoch_mgr: Arc<EpochManager>,
@@ -582,6 +598,10 @@ where
             committed: AtomicU128::new(word),
             order,
             size: AtomicU64::new(meta.size),
+            meta_writes: std::sync::Mutex::new(MetaWrites {
+                txn_id: meta.txn_id,
+                slot: active_slot,
+            }),
             #[cfg(any(test, feature = "testing"))]
             after_publish_hook: std::sync::Mutex::new(None),
         }
@@ -1497,23 +1517,15 @@ where
     pub fn commit(&self, new_root_id: NodeId, _height: u64, _size: u64) -> Result<(), TreeError> {
         let current = self.snapshot();
         let new_txn_id = current.txn_id() + 1;
-        // Write to whichever of the two metadata slots this transaction maps to.
-        let target_slot = if new_txn_id % 2 == 0 {
-            self.meta_a
-        } else {
-            self.meta_b
-        };
-
-        MetadataManager::commit_metadata(
-            &*self.page_storage,
-            target_slot,
-            new_txn_id,
-            self.id,
-            new_root_id,
-            self.get_height(),
-            self.get_order(),
-            self.get_size(),
-        )?;
+        self.write_metadata_if_newest(&Metadata {
+            root_node_id: new_root_id,
+            id: self.id,
+            txn_id: new_txn_id,
+            height: self.get_height(),
+            order: self.get_order(),
+            size: self.get_size(),
+            checksum: 0,
+        })?;
 
         self.storage.flush()?;
 
@@ -1578,12 +1590,6 @@ where
                         hook(new_txn_id);
                     }
                 }
-                let slot = if new_txn_id % 2 == 0 {
-                    self.meta_a
-                } else {
-                    self.meta_b
-                };
-
                 // Reconstruct the full on-disk metadata record (checksum is filled in by
                 // the metadata manager on write).
                 let metadata = Metadata {
@@ -1603,13 +1609,12 @@ where
                 self.storage
                     .flush()
                     .map_err(|e| CommitError::NotDurable(format!("flushing node pages: {e}")))?;
-                MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, &metadata)
-                    .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
+                self.write_metadata_if_newest(&metadata)?;
+                // Makes this commit's record durable, or a newer one that replaced it: that
+                // record reached the page cache before this flush started.
                 self.storage
                     .flush()
                     .map_err(|e| CommitError::NotDurable(format!("flushing metadata: {e}")))?;
-                // Publish the approximate entry count after durability.
-                self.size.store(new_meta.size, Ordering::Release);
                 // Reclamation of old nodes is deferred until after the new metadata is durable and
                 // visible.
                 self.epoch_mgr.advance();
@@ -1703,6 +1708,33 @@ where
         Ok(())
     }
 
+    /// Writes `metadata` to the tree's next slot, unless a newer commit has
+    /// already written its own, which covers this one (it was built on it).
+    ///
+    /// The slot alternates per write, not by `txn_id` parity: skipped commits
+    /// would otherwise let two writes in a row land in one slot, and a torn
+    /// write could then destroy the last good record. Publishes the entry
+    /// count with the record, so `len()` never goes backwards.
+    fn write_metadata_if_newest(&self, metadata: &Metadata) -> Result<(), CommitError> {
+        let mut last = self.meta_writes.lock().unwrap();
+        if metadata.txn_id <= last.txn_id {
+            return Ok(());
+        }
+        let slot = if last.slot == self.meta_a {
+            self.meta_b
+        } else {
+            self.meta_a
+        };
+        MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, metadata)
+            .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
+        *last = MetaWrites {
+            txn_id: metadata.txn_id,
+            slot,
+        };
+        self.size.store(metadata.size, Ordering::Release);
+        Ok(())
+    }
+
     /// Installs a hook called with each new `txn_id` right after its CAS,
     /// before the commit is made durable; for testing only.
     #[cfg(any(test, feature = "testing"))]
@@ -1789,7 +1821,7 @@ mod tests {
         assert_eq!(m.txn_id, 2);
 
         let (slot, txn, rid, hgt, _ord, sz) = h.storage.last_commit().unwrap();
-        assert_eq!(slot, (txn % 2) as u8);
+        assert_eq!(slot, 1, "A is active on open, so the first write goes to B");
         assert_eq!(txn, 2);
         assert_eq!(rid, 42);
         assert_eq!(hgt, 3);
@@ -1854,9 +1886,9 @@ mod tests {
         }
     }
 
-    // The slot should follow the transaction ID modulo 2
+    // Each metadata write goes to the other slot from the previous write.
     #[test]
-    fn slot_follows_txn_mod2() {
+    fn metadata_slots_alternate_per_write() {
         let storage = TestStorage::new(); // Reset the test storage state
         let h = test_tree::<TestStorage>(storage, 128);
         for i in 0..6 {
@@ -1874,8 +1906,97 @@ mod tests {
                 )
                 .unwrap();
             let (slot, txn, ..) = h.storage.last_commit().unwrap();
-            assert_eq!(slot, (txn % 2) as u8);
+            assert_eq!(txn, i + 2);
+            assert_eq!(slot, ((i + 1) % 2) as u8, "write {i} went to slot {slot}");
         }
+    }
+
+    // Concurrent commits, delayed at random between their CAS and their
+    // metadata write: the records written must only move forward, alternating
+    // slots, so neither slot ever regresses.
+    #[test]
+    fn concurrent_commits_write_metadata_in_order() {
+        let h = test_tree::<TestStorage>(TestStorage::new(), 128);
+        h.tree.set_after_publish_hook(Some(Arc::new(|txn: u64| {
+            // Deterministic pseudo-random stall for some commits.
+            let x = txn.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59;
+            if x < 8 {
+                std::thread::sleep(std::time::Duration::from_micros(x * 200));
+            }
+        })));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let tree = Arc::clone(&h.tree);
+                std::thread::spawn(move || {
+                    let mut done = 0;
+                    while done < 100 {
+                        let base = BaseVersion {
+                            base_word: tree.base_word(),
+                        };
+                        let staged = StagedMetadata {
+                            root_id: 7,
+                            height: 1,
+                            size: 0,
+                        };
+                        match tree.try_commit(&base, staged) {
+                            Ok(()) => done += 1,
+                            Err(CommitError::RebaseRequired) => {}
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        let writes = h.storage.all_commits();
+        assert!(!writes.is_empty());
+        for pair in writes.windows(2) {
+            let ((slot0, txn0, ..), (slot1, txn1, ..)) = (pair[0], pair[1]);
+            assert!(
+                txn1 > txn0,
+                "metadata went backwards: txn {txn0} then {txn1}"
+            );
+            assert_ne!(slot0, slot1, "two writes in a row to slot {slot0}");
+        }
+        // The last commit (txn 801) always writes: nothing newer exists.
+        assert_eq!(writes.last().unwrap().1, 801);
+    }
+
+    // A commit whose metadata write comes after a newer commit's writes
+    // nothing: the newer record covers it.
+    #[test]
+    fn a_stale_metadata_write_is_skipped() {
+        let h = test_tree::<TestStorage>(TestStorage::new(), 128);
+        let base = |w| BaseVersion { base_word: w };
+        let staged = |root_id| StagedMetadata {
+            root_id,
+            height: 1,
+            size: 0,
+        };
+        h.tree
+            .try_commit(&base(h.tree.base_word()), staged(10))
+            .unwrap(); // txn 2 → B
+        h.tree
+            .try_commit(&base(h.tree.base_word()), staged(11))
+            .unwrap(); // txn 3 → A
+        let writes_before = h.storage.all_commits().len();
+
+        // Txn 2's metadata write arriving late must be a no-op.
+        let stale = Metadata {
+            root_node_id: 10,
+            id: 1,
+            txn_id: 2,
+            height: 1,
+            order: 128,
+            size: 0,
+            checksum: 0,
+        };
+        h.tree.write_metadata_if_newest(&stale).unwrap();
+        assert_eq!(h.storage.all_commits().len(), writes_before);
+        assert_eq!(h.storage.last_commit().unwrap().1, 3);
     }
 
     // A metadata write failure after the CAS is not rolled back: readers may

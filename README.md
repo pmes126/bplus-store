@@ -133,8 +133,8 @@ take a mutex.
 ## Durability
 
 A commit (1) publishes the new root by CAS, visible to in-process readers at once;
-(2) `fdatasync`s the new node pages; (3) writes metadata to the inactive A/B slot
-(`txn_id % 2`); (4) `fdatasync`s again. A crash before step 4 completes leaves either the
+(2) `fdatasync`s the new node pages; (3) writes metadata to the A/B slot not written last,
+unless a newer commit on the tree already wrote its own; (4) `fdatasync`s again. A crash before step 4 completes leaves either the
 previous commit or, if the metadata reached disk intact, the new one. A failed `fdatasync`
 is not retried; the database fails stop (see *API*). If the metadata write
 is torn, that slot fails its CRC and the tree cannot be opened until fallback to the other

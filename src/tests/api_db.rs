@@ -1809,7 +1809,6 @@ fn close_after_a_poison_writes_no_snapshot() {
 /// acknowledged. When T1 resumes, its older metadata must not replace T3's:
 /// after a reopen, every acknowledged commit must be there.
 #[test]
-#[ignore = "known bug: metadata slots written out of order (ROADMAP)"]
 fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
     use crate::bplustree::transaction::WriteTransaction;
     use crate::keyfmt::{KeyFormat, raw::RawFormat};
@@ -1892,4 +1891,42 @@ fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
             String::from_utf8_lossy(key)
         );
     }
+}
+
+#[test]
+fn probe_four_writers_one_handle() {
+    let (mut fails, mut first) = (0, None);
+    let rounds: u64 = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    for _ in 0..rounds {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let tree = std::sync::Arc::new(db.create_tree::<u64, String>("t", 64).unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let hs: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (tree, barrier) = (tree.clone(), barrier.clone());
+                std::thread::spawn(move || -> Result<(), String> {
+                    barrier.wait();
+                    for i in 0..200u64 {
+                        let k = t * 200 + i;
+                        loop {
+                            match tree.put(&k, &format!("val_{k}")) {
+                                Ok(()) => break,
+                                Err(crate::api::ApiError::TxnAborted) => continue,
+                                Err(e) => return Err(format!("put {k}: {e}")),
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in hs {
+            if let Err(e) = h.join().unwrap() {
+                fails += 1;
+                first.get_or_insert(e);
+            }
+        }
+    }
+    eprintln!("PROBE failed writer-runs: {fails} of {}; first: {first:?}", rounds * 4);
 }

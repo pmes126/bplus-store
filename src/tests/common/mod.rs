@@ -67,6 +67,7 @@ where
         meta,
         TEST_META_A,
         TEST_META_B,
+        TEST_META_A, // in-memory trees: no record yet, A counts as active
         KeyFormat::Raw(RawFormat),
         KeyEncodingId::RawBytes,
         epoch_mgr,
@@ -97,6 +98,7 @@ where
         meta,
         TEST_META_A,
         TEST_META_B,
+        TEST_META_A, // in-memory trees: no record yet, A counts as active
         KeyFormat::Raw(RawFormat),
         KeyEncodingId::RawBytes,
         epoch_mgr,
@@ -170,6 +172,7 @@ pub fn make_tree(
         init_meta,
         TEST_META_A,
         TEST_META_B,
+        TEST_META_A, // both slots hold the same record: A counts as active
         key_format,
         KeyEncodingId::RawBytes,
         epoch_mgr,
@@ -195,7 +198,8 @@ pub fn load_tree(
     let page_storage = Arc::new(FilePageStorage::open(&meta_path)?);
 
     // Recover committed state from the double-buffered metadata slots.
-    let meta = MetadataManager::read_active_meta(&*page_storage, TEST_META_A, TEST_META_B)?;
+    let (meta, active_slot) =
+        MetadataManager::read_active_meta_and_slot(&*page_storage, TEST_META_A, TEST_META_B)?;
 
     let epoch_mgr = node_storage.epoch_mgr().clone();
     let tree = BPlusTree::open(
@@ -204,6 +208,7 @@ pub fn load_tree(
         meta,
         TEST_META_A,
         TEST_META_B,
+        active_slot,
         KeyFormat::Raw(RawFormat),
         KeyEncodingId::RawBytes,
         epoch_mgr,

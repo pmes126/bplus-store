@@ -1,4 +1,4 @@
-use bplus_store::api::Db;
+use bplus_store::api::{ApiError, Db};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
@@ -39,7 +39,16 @@ fn bench_concurrent_writers(c: &mut Criterion) {
                                 let base = t as u64 * per_thread;
                                 barrier.wait();
                                 for i in 0..per_thread {
-                                    tree.put(&(base + i), &format!("val_{}", base + i)).unwrap();
+                                    // Same-tree writers collide; a put that exhausts its
+                                    // retries is retried, as an application would.
+                                    let value = format!("val_{}", base + i);
+                                    loop {
+                                        match tree.put(&(base + i), &value) {
+                                            Ok(()) => break,
+                                            Err(ApiError::TxnAborted) => continue,
+                                            Err(e) => panic!("put failed: {e}"),
+                                        }
+                                    }
                                 }
                             })
                         })

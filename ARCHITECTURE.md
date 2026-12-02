@@ -111,8 +111,9 @@ append) is skipped; a CRC mismatch on a complete record is corruption.
 root_node_id | tree_id | txn_id | height | order | size | crc32c
 ```
 
-Commits write slot `txn_id % 2`, leaving the other slot intact; open uses the slot with
-the higher `txn_id`. Both slots must currently pass their CRC: if one fails, the tree cannot
+Each metadata write goes to the other slot from the tree's previous write, leaving the
+last record intact; open uses the slot with the higher `txn_id` and resumes alternation
+from it. Both slots must currently pass their CRC: if one fails, the tree cannot
 be opened (fallback is on the roadmap).
 
 ### Freelist snapshot (format v2)
@@ -285,7 +286,7 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 1. Load the committed word (Acquire).
 2. Replay staged writes on COW copies.
 3. CAS the committed word (SeqCst).
-   ├─ success: fdatasync node pages → write metadata slot txn_id % 2 → fdatasync
+   ├─ success: fdatasync node pages → write metadata if newest (ordering guard) → fdatasync
    │           → advance epoch → reclaim pages no reader can see
    │           (any failure here: CommitError::NotDurable, see Fail-stop)
    └─ failure: retire speculative pages at epoch 0 → CommitError::RebaseRequired;
@@ -298,6 +299,24 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
   x86-64 and AArch64 have one.
 - `SeqCst` on the CAS is stronger than needed; it is off the hot path and keeps the
   ordering obvious.
+
+### Metadata ordering
+
+The CAS orders publication, not the durability phase after it: writers on one tree make
+their commits durable concurrently, and a commit delayed after its CAS (preemption,
+fsync wake-up order) can reach its metadata write after a newer commit. Writing then
+would replace the newer record with an older one, losing an acknowledged commit if a
+crash followed.
+
+A per-tree mutex holds `(txn_id, slot)` of the last metadata write. A commit writes its
+record only if its `txn_id` is higher, into the other slot, and publishes `len()` with it;
+otherwise it skips: the newer record covers it, since that commit was built on it. The
+final `fdatasync` makes the newer record durable either way, because it reached the page
+cache before that flush started. The mutex is held for the one-page write, never across an
+fsync; writers on different trees never share it.
+
+Slots alternate per write rather than by `txn_id` parity: with skips, parity could send two
+writes in a row to one slot, and a torn write would then destroy the last good record.
 - Optimistic commits suit low contention. Writers to the same tree that collide redo
   their work; writers to different trees never collide.
 
@@ -509,6 +528,7 @@ build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and
 | Reader's pages freed under it | `pin()` read the epoch, then registered; a reclaim could run in between | load and register under one lock |
 | Nested pin unregisters the outer reader (reproduced: a same-thread `put` inside a 3,000-key scan returned a post-snapshot value; the scan stopped after 72 keys) | one registry entry per thread; the inner pin overwrote it and the inner guard removed it | internal `*_inner` methods stopped pinning; then the registry became re-entrant (per-thread depth, oldest epoch kept) |
 | `WriteTransaction::commit` read freed pages | the replay walked the tree without a guard | pin for the replay, unpin before `try_commit` |
+| Acknowledged commit lost after a crash (up to ~10% of metadata writes stale with 8 writers on one tree, btrfs) | the durability phase after the CAS was unordered; a delayed commit overwrote a newer one's slot | per-tree guard: write only if newest, alternate slots per write |
 | Failed fsync: published pages freed, error hidden as `TxnAborted` | `WriteTransaction` treated every commit error as a lost CAS race: it queued the published root's pages for reuse and retried on top of it | retry only on `RebaseRequired`; fail-stop on `NotDurable` |
 | Lost keys under concurrent writers (1–5 per 500-key round) | ABA: `AtomicPtr<Metadata>` CAS matched a reused heap address | CAS on a packed `AtomicU128` with a monotonic `txn_id` |
 
