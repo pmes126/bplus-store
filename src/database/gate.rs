@@ -1,19 +1,12 @@
-//! Write gate: lets a database close while handles to it still exist.
+//! Write gate: stops a tree's handles when the tree is dropped.
 //!
-//! `Tree` handles can outlive the `Db` they came from. Once the database is
-//! closed they must stop working, and the freelist snapshot written at close
-//! must not be made stale by a write that was already running. The gate
-//! provides both: every write enters it for its duration, and [`close`]
-//! refuses new writes, then waits until the in-flight ones have left.
+//! Every write to a tree enters the tree's gate for its duration. `drop_tree`
+//! closes the gate, which refuses new writes and waits until the in-flight
+//! ones have left, so no handle can write to the tree's pages afterwards.
+//! Reads only check [`is_closed`].
 //!
-//! Reads only check [`is_closed`]: they never allocate pages, so they cannot
-//! make the snapshot stale, and the database's file lock is held until the
-//! last handle is dropped, so a read already in progress stays safe.
-//!
-//! [`close`]: WriteGate::close
 //! [`is_closed`]: WriteGate::is_closed
 
-use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
@@ -23,50 +16,6 @@ const CLOSED: u64 = 1 << 63;
 /// Returned when an operation is attempted after the gate has closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Closed;
-
-/// The database's lifetime, shared by the `Database` and every `Tree` handle.
-///
-/// Holds the write gate and the exclusive `db.lock` file. Handles keep an
-/// `Arc` to this rather than to the whole `Database`: they need only to know
-/// whether the database is open, and to keep the lock held while they exist.
-/// The lock is released when the last owner (the `Database` or a handle)
-/// drops it.
-#[derive(Debug)]
-pub struct Lifecycle {
-    writes: WriteGate,
-    /// Exclusive `flock` on `db.lock`, released when this `File` is dropped.
-    _lock_file: File,
-}
-
-impl Lifecycle {
-    /// Creates an open lifecycle holding the already-acquired lock file.
-    pub fn new(lock_file: File) -> Self {
-        Self {
-            writes: WriteGate::new(),
-            _lock_file: lock_file,
-        }
-    }
-
-    /// Enters the gate for one write; hold the guard until it has committed.
-    pub fn begin_write(&self) -> Result<WriteGuard<'_>, Closed> {
-        self.writes.enter()
-    }
-
-    /// Fails once the database is closed; called at the start of reads.
-    pub fn check_open(&self) -> Result<(), Closed> {
-        if self.writes.is_closed() {
-            Err(Closed)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Refuses further operations and waits for writes already in progress.
-    /// Idempotent.
-    pub fn close(&self) {
-        self.writes.close();
-    }
-}
 
 /// Counts in-flight writes and blocks new ones once closed.
 #[derive(Debug, Default)]

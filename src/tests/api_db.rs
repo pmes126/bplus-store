@@ -363,7 +363,8 @@ fn freelist_persists_across_close_and_reopen() {
             tree.delete(&i).unwrap();
         }
 
-        // Close checkpoints the freelist.
+        // Closing the last handle writes the freelist snapshot.
+        drop(tree);
         db.close().unwrap();
     }
 
@@ -400,6 +401,7 @@ fn freelist_persists_across_close_and_reopen() {
             );
         }
 
+        drop(tree);
         db.close().unwrap();
     }
 }
@@ -1124,9 +1126,10 @@ fn crash_and_damage_root(dir: &std::path::Path, fill: u8) -> u64 {
     fill_then_crash(dir, 2000);
     let root = {
         let db = database::open::<FilePageStorage, _>(dir).unwrap();
+        // Leave no snapshot, as after a crash, so the next open rebuilds the
+        // freelist and walks the damaged tree.
+        db.skip_snapshot_on_drop();
         db.committed_root("t")
-        // Dropping a `Database` directly writes no snapshot, so the next open
-        // must rebuild the freelist again.
     };
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -1168,52 +1171,44 @@ fn open_fails_when_a_tree_cannot_be_walked_during_rebuild() {
 }
 
 // ---------------------------------------------------------------------------
-// Closed-handle gate: Tree handles must stop working once the Db is closed
+// Lifecycle: the database closes when its last handle is dropped
 // ---------------------------------------------------------------------------
 
-fn is_closed<T: std::fmt::Debug>(r: Result<T, crate::api::ApiError>) -> bool {
-    matches!(r, Err(crate::api::ApiError::Closed))
+fn snapshot_exists(dir: &std::path::Path) -> bool {
+    dir.join("freelist.snapshot").exists()
 }
 
 #[test]
-fn every_tree_operation_fails_after_close() {
-    for close_explicitly in [true, false] {
-        let dir = TempDir::new().unwrap();
-        let db = Db::open(dir.path()).unwrap();
-        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
-        tree.put(&1, &"one".to_string()).unwrap();
-        let mut staged = tree.txn();
-        staged.insert(&2, &"two".to_string());
-        if close_explicitly {
-            db.close().unwrap();
-        } else {
-            drop(db);
-        }
+fn trees_keep_the_database_open_after_the_db_handle_is_dropped() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    tree.put(&1, &"one".to_string()).unwrap();
+    let mut staged = tree.txn();
+    staged.insert(&2, &"two".to_string());
+    drop(db);
 
-        let how = if close_explicitly { "close()" } else { "drop" };
-        assert!(
-            is_closed(tree.put(&3, &"three".to_string())),
-            "put after {how}"
-        );
-        assert!(is_closed(tree.delete(&1)), "delete after {how}");
-        assert!(is_closed(tree.get(&1)), "get after {how}");
-        assert!(is_closed(tree.contains_key(&1)), "contains_key after {how}");
-        assert!(
-            is_closed(tree.range(&0, &10).map(|_| ())),
-            "range after {how}"
-        );
-        assert!(
-            is_closed(tree.range_from(&0).map(|_| ())),
-            "range_from after {how}"
-        );
-        assert!(is_closed(staged.commit()), "txn commit after {how}");
-    }
+    tree.put(&3, &"three".to_string()).unwrap();
+    staged.commit().unwrap();
+    assert_eq!(tree.get(&1).unwrap().as_deref(), Some("one"));
+    assert!(tree.contains_key(&2).unwrap());
+    assert_eq!(tree.range_from(&0).unwrap().count(), 3);
+    assert!(!snapshot_exists(dir.path()), "the database is still open");
+
+    drop(tree);
+    assert!(
+        snapshot_exists(dir.path()),
+        "the last handle closes the database"
+    );
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(db.open_tree::<u64, String>("t").unwrap().len(), 3);
 }
 
 #[test]
-fn writes_after_close_cannot_make_the_snapshot_stale() {
-    // Before the gate, a handle that kept writing after close used pages the
-    // snapshot listed as free, and the next open handed them out again.
+fn writes_after_the_db_is_dropped_are_in_the_snapshot() {
+    // The snapshot is written only when the last handle goes, so no write can
+    // follow it: a handle that keeps writing after `Db` is dropped cannot make
+    // it stale.
     let dir = TempDir::new().unwrap();
     {
         let db = Db::open(dir.path()).unwrap();
@@ -1224,13 +1219,43 @@ fn writes_after_close_cannot_make_the_snapshot_stale() {
             scratch.put(&i, &format!("s-{i}")).unwrap();
         }
         drop(scratch);
-        db.drop_tree("scratch").unwrap();
-        db.close().unwrap();
+        db.drop_tree("scratch").unwrap(); // many free pages for later writes
+        drop(db);
         for i in 1000..2000u64 {
-            assert!(is_closed(tree.put(&i, &format!("old-{i}"))));
+            tree.put(&i, &format!("old-{i}")).unwrap();
         }
     }
-    reopen_write_and_verify(dir.path(), 1000, 500);
+    assert!(snapshot_exists(dir.path()));
+    reopen_write_and_verify(dir.path(), 2000, 500);
+}
+
+#[test]
+fn close_reports_in_use_while_other_handles_are_alive() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    assert!(matches!(db.close(), Err(crate::api::ApiError::InUse)));
+
+    tree.put(&1, &"one".to_string()).unwrap();
+    assert!(!snapshot_exists(dir.path()));
+    drop(tree);
+    assert!(snapshot_exists(dir.path()));
+    assert!(Db::open(dir.path()).is_ok());
+}
+
+#[test]
+fn close_as_the_last_handle_writes_the_snapshot_and_unlocks() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    tree.put(&1, &"one".to_string()).unwrap();
+    drop(tree);
+    db.close().unwrap();
+    assert!(snapshot_exists(dir.path()));
+    assert!(
+        Db::open(dir.path()).is_ok(),
+        "the lock is released by close"
+    );
 }
 
 #[test]
@@ -1238,7 +1263,7 @@ fn file_lock_is_held_until_the_last_handle_is_dropped() {
     let dir = TempDir::new().unwrap();
     let db = Db::open(dir.path()).unwrap();
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
-    db.close().unwrap();
+    drop(db);
     assert!(
         Db::open(dir.path()).is_err(),
         "the database must stay locked while a Tree handle is alive"
@@ -1251,54 +1276,46 @@ fn file_lock_is_held_until_the_last_handle_is_dropped() {
 }
 
 #[test]
-fn iterator_opened_before_close_keeps_reading() {
+fn iterator_keeps_reading_after_the_db_is_dropped() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().to_path_buf();
-    // Closing on the thread that holds the iterator must not wait for it.
-    with_deadline(30, move || {
-        let db = Db::open(&path).unwrap();
-        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
-        for i in 0..500u64 {
-            tree.put(&i, &format!("v{i}")).unwrap();
-        }
-        let iter = tree.range(&0, &500).unwrap();
-        db.close().unwrap();
-        let read: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
-        assert_eq!(read.len(), 500);
-        assert_eq!(read[499], (499, "v499".to_string()));
-    });
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    for i in 0..500u64 {
+        tree.put(&i, &format!("v{i}")).unwrap();
+    }
+    let iter = tree.range(&0, &500).unwrap();
+    drop(db);
+    let read: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
+    assert_eq!(read.len(), 500);
+    assert_eq!(read[499], (499, "v499".to_string()));
 }
 
 #[test]
-fn close_racing_a_writer_keeps_every_acknowledged_write() {
+fn dropping_the_db_while_a_writer_runs_keeps_every_acknowledged_write() {
     let dir = TempDir::new().unwrap();
     let db = Db::open(dir.path()).unwrap();
     let tree = std::sync::Arc::new(db.create_tree::<u64, String>("t", 64).unwrap());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let writer = {
-        let tree = std::sync::Arc::clone(&tree);
+        let (tree, stop) = (std::sync::Arc::clone(&tree), std::sync::Arc::clone(&stop));
         std::thread::spawn(move || {
             let mut acked = 0u64;
-            loop {
-                match tree.put(&acked, &format!("old-{acked}")) {
-                    Ok(()) => acked += 1,
-                    Err(crate::api::ApiError::Closed) => return acked,
-                    Err(e) => panic!("unexpected error: {e}"),
-                }
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                tree.put(&acked, &format!("old-{acked}")).unwrap();
+                acked += 1;
             }
+            acked
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    db.close().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    drop(db); // the writer's handle keeps the database open
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let acked = writer.join().unwrap();
-    assert!(
-        acked > 0,
-        "the writer should have committed before the close"
-    );
+    assert!(acked > 0);
     drop(tree);
 
-    // Every acknowledged write survives, and the snapshot written by close is
-    // safe to reuse.
     reopen_write_and_verify(dir.path(), acked, 500);
 }
 
