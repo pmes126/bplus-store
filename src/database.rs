@@ -234,7 +234,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             return Err(DatabaseError::NotFound("tree not found".into()));
         }
 
-        let meta = MetadataManager::read_active_meta(
+        let (meta, active_slot) = MetadataManager::read_active_meta_and_slot(
             self.meta_storage.as_ref(),
             tree_meta.meta_a,
             tree_meta.meta_b,
@@ -247,6 +247,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             meta,
             tree_meta.meta_a,
             tree_meta.meta_b,
+            active_slot,
             tree_meta.keyfmt_id,
             tree_meta.key_encoding,
             Arc::clone(&self.epoch_mgr),

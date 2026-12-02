@@ -65,14 +65,23 @@ impl MetadataManager {
         meta_a: u64,
         meta_b: u64,
     ) -> Result<Metadata, MetadataError> {
+        Ok(Self::read_active_meta_and_slot(storage, meta_a, meta_b)?.0)
+    }
+
+    /// Like [`read_active_meta`](Self::read_active_meta), also returning the
+    /// slot the record was read from. On a tie (a new tree) slot A is active.
+    pub fn read_active_meta_and_slot<S: PageStorage>(
+        storage: &S,
+        meta_a: u64,
+        meta_b: u64,
+    ) -> Result<(Metadata, u64), MetadataError> {
         let meta0 = Self::read_metadata(storage, meta_a)?;
         let meta1 = Self::read_metadata(storage, meta_b)?;
-        let active_meta = if meta0.data.txn_id >= meta1.data.txn_id {
-            meta0
+        Ok(if meta0.data.txn_id >= meta1.data.txn_id {
+            (meta0.data, meta_a)
         } else {
-            meta1
-        };
-        Ok(active_meta.data)
+            (meta1.data, meta_b)
+        })
     }
 
     /// Returns the metadata with the higher transaction ID without validating the checksum.
@@ -88,22 +97,6 @@ impl MetadataManager {
         } else {
             Ok(meta1.data)
         }
-    }
-
-    /// Constructs a metadata page from individual fields and writes it to `slot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_metadata<S: PageStorage>(
-        storage: &S,
-        slot: u64,
-        txn_id: u64,
-        id: u64,
-        root: u64,
-        height: u64,
-        order: u64,
-        size: u64,
-    ) -> Result<(), MetadataError> {
-        let mut metadata_page = new_metadata_page(root, txn_id, id, 0, height, order, size);
-        Self::write_metadata(storage, slot, &mut metadata_page)
     }
 
     /// Writes a pre-built [`Metadata`] object to `slot`, calculating its checksum first.
