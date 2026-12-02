@@ -71,7 +71,8 @@ txn.commit()?;
 for entry in tree.range(&0, &100)? {
     let (k, v) = entry?;
 }
-db.close()?;
+// The database closes when its last handle (here `db` or `tree`) is dropped.
+// Optionally, drop the trees and call `db.close()?` to see shutdown errors.
 ```
 
 Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/bytes_api.rs`).
@@ -97,10 +98,12 @@ rather than overwrite each other.
 `ApiError::TreeDropped`. `drop_tree` waits for writes in progress on the tree; a `RangeIter`
 created before the drop can still be read to the end.
 
-**Closing.** After `db.close()` or dropping the `Db`, every `Tree` operation returns
-`ApiError::Closed`. `close()` waits for writes in progress, then writes the freelist
-snapshot. A `RangeIter` created before close can still be read. The file lock is held until
-the last `Tree` handle is dropped.
+**Closing.** `Db` and every `Tree` share the open database, which closes when the last of
+them is dropped: it writes the freelist snapshot and releases the file lock. A `Tree` keeps
+working after the `Db` is dropped. Commits are durable when they return, so closing only
+affects the snapshot (a hint for the next open) and the lock. `db.close()` closes explicitly
+and returns snapshot errors that `drop` can only log; it returns `ApiError::InUse` if other
+handles are still alive.
 
 ---
 
@@ -226,7 +229,8 @@ storage, LMDB or redb.
 
 - Key codecs must preserve order, or range scans return wrong results.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
-- Reopening a directory fails while any `Tree` handle from a closed `Db` is still alive.
+- The database stays open, and locked, while any handle is alive, including a `Tree`
+  kept by a background thread after the `Db` is dropped.
 - Heavy contention on one tree can make a commit exhaust its retries
   (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the

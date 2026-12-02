@@ -10,6 +10,11 @@ path to a stable 1.0.0.
 
 ## [Unreleased]
 ### Changed
+- **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
+  it closes, writing the freelist snapshot and releasing the file lock, when
+  the last handle is dropped. A `Tree` keeps working after the `Db` is dropped.
+  `Db::close()` is optional: as the last handle it closes and returns snapshot
+  errors, otherwise it returns `ApiError::InUse`.
 - **Breaking on-disk format** (`SUPERBLOCK_VERSION` 1 → 2): 0.7.x databases are
   rejected on open.
   - Checksums use CRC-32C (`crc32c` crate) instead of CRC-32 (`crc32fast`), as
@@ -41,12 +46,11 @@ path to a stable 1.0.0.
   only if it verifies and is deleted once read; otherwise the freelist is
   rebuilt by walking every tree. A tree that cannot be walked fails the open
   with a corruption error.
-- **Handles working after close.** `Tree` handles outlived `Db::close()`, so
-  writes after close could stale the snapshot and the file lock was released
-  while handles still used the file. Operations now return `ApiError::Closed`
-  after close or drop; `close()` waits for in-flight writes; a `RangeIter`
-  created before close can still be read; the lock is held until the last
-  handle is dropped.
+- **Handles outliving the `Db`.** `Tree` handles kept working after `Db::close()`
+  or drop, so their writes could make the freelist snapshot stale (the next open
+  reused live pages), and the file lock was released while they still used the
+  file. The database now closes only when its last handle is dropped (see
+  *Changed*).
 - Superblock and snapshot version errors no longer say "manifest".
 - **Nested epoch pins.** A `get` or `put` on any tree inside a `RangeIter` loop on
   the same thread (e.g. a lookup in a related tree) unregistered the iterator, so commits could reclaim pages it was still
@@ -57,7 +61,7 @@ path to a stable 1.0.0.
   skipping them.
 
 ### Added
-- `ApiError::Closed`, `ApiError::TreeDropped`.
+- `ApiError::TreeDropped`, `ApiError::InUse`.
 - `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
 - `loom-model` crate modelling the commit publish protocol (branch
   `CASPtrPlusGeneration`, not yet on `main`).

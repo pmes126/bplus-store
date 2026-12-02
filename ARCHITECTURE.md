@@ -41,7 +41,7 @@ Platform: Unix only (`flock`, `pread`/`pwrite` via `FileExt`).
 ```
 api          Db, Tree<K,V>, WriteTxn, RangeIter, ApiError           src/api.rs, src/api/
 database     Database, recovery, Catalog, manifest, Metadata,       src/database.rs,
-             Superblock, Lifecycle/WriteGate                        src/database/
+             Superblock, per-tree WriteGate                         src/database/
 bplustree    BPlusTree, SharedBPlusTree, WriteTransaction,          src/bplustree/
              BPlusTreeIter, NodeView
 storage      PageStorage, NodeStorage, FilePageStorage,             src/storage.rs,
@@ -399,9 +399,9 @@ Codecs must preserve order: search and range scans compare bytes.
 ### Locking
 
 `Db::open` takes an exclusive, non-blocking `flock` on `db.lock` before touching other
-files; a second opener gets `DatabaseError::Locked`. The lock lives in the shared
-`Lifecycle` and is released when the last handle (`Db` or `Tree`) is dropped. `flock` is
-advisory, as in SQLite, LMDB, and RocksDB.
+files; a second opener gets `DatabaseError::Locked`. The lock is a field of `Database` and is
+released when it is dropped, after the last handle (`Db` or `Tree`). `flock` is advisory, as
+in SQLite, LMDB, and RocksDB.
 
 ### Recovery
 
@@ -425,19 +425,18 @@ advisory, as in SQLite, LMDB, and RocksDB.
 
 ### Closing
 
-`Db::close()` and dropping the `Db` close the `Lifecycle`'s write gate, then write the
-snapshot:
+`Db` and every `Tree` hold an `Arc<Database>`. Shutdown is `Database`'s `Drop`, which runs
+when the last handle is dropped: it writes the freelist snapshot, then the lock file is
+released as its field drops. No handle exists at that point, so no write can follow the
+snapshot; this needs no gate.
 
-- Writes (`put`, `delete`, `WriteTxn::commit`) hold the gate for the whole commit. Closing
-  refuses new writes and waits for the in-flight ones, so the snapshot covers every
-  committed write.
-- Reads only check that the gate is open. They cannot stale the snapshot, and waiting for
-  them would deadlock a thread that closes while holding an iterator.
-- After close every `Tree` operation returns `ApiError::Closed`. Handles hold the
-  `Lifecycle`, not the `Database`, so the lock outlives the `Db` while they exist.
+`Db::close(self)` uses `Arc::try_unwrap`: as the last handle it writes the snapshot itself,
+returning any error (`Drop` can only log one), and skips the write in `Drop`; otherwise it
+returns `ApiError::InUse` and the database closes with the remaining handles.
 
-Gate state is one `AtomicU64` (closed bit plus in-flight count); `close()` waits on a
-condition variable for the count to drain.
+A tree's `WriteGate` (one `AtomicU64`: closed bit plus in-flight count, and a condition
+variable) is the only gate. Writes hold it for the whole commit; `drop_tree` closes it and
+waits for the in-flight count to drain.
 
 ---
 
