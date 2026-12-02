@@ -82,7 +82,8 @@ Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/byte
 ## API
 
 **`Db`**: `open(dir)`, `create_tree(name, order)`, `open_tree(name)`, `tree(name, order)`
-(open or create), `rename_tree`, `drop_tree`, `list_trees`, `format_version`, `close`.
+(open or create), `rename_tree`, `drop_tree`, `list_trees`, `format_version`, `poison`,
+`close`.
 
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (errors if the key is absent),
 `txn`, `range(start, end)` (half-open), `range_from(start)`, `len`, `is_empty`, `height`.
@@ -104,6 +105,12 @@ working after the `Db` is dropped. Commits are durable when they return, so clos
 affects the snapshot (a hint for the next open) and the lock. `db.close()` closes explicitly
 and returns snapshot errors that `drop` can only log; it returns `ApiError::InUse` if other
 handles are still alive.
+
+**Fail-stop.** If a commit's `fdatasync` fails, the database stops: that write and every
+later operation on every handle return `ApiError::Poisoned` until the database is reopened,
+which recovers the last durable state. `close` then writes no snapshot and returns
+`Poisoned` too. `db.poison(reason)` stops it the same way on request.
+There is no flush call; commits are durable when they return.
 
 ---
 
@@ -128,7 +135,8 @@ take a mutex.
 A commit (1) publishes the new root by CAS, visible to in-process readers at once;
 (2) `fdatasync`s the new node pages; (3) writes metadata to the inactive A/B slot
 (`txn_id % 2`); (4) `fdatasync`s again. A crash before step 4 completes leaves either the
-previous commit or, if the metadata reached disk intact, the new one. If the metadata write
+previous commit or, if the metadata reached disk intact, the new one. A failed `fdatasync`
+is not retried; the database fails stop (see *API*). If the metadata write
 is torn, that slot fails its CRC and the tree cannot be opened until fallback to the other
 slot is implemented ([ROADMAP.md](ROADMAP.md#known-limitations)).
 
