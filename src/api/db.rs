@@ -13,7 +13,7 @@ use crate::bplustree::iterator::BPlusTreeIter;
 use crate::bplustree::transaction::{TxnStatus, WriteTransaction};
 use crate::bplustree::tree::SharedBPlusTree;
 use crate::codec::kv::{KeyCodec, ValueCodec};
-use crate::database::gate::{Lifecycle, WriteGate, WriteGuard};
+use crate::database::gate::{WriteGate, WriteGuard};
 use crate::database::{self, Database};
 use crate::keyfmt::KeyFormat;
 use crate::keyfmt::raw::RawFormat;
@@ -22,16 +22,21 @@ use crate::storage::paged_node_storage::PagedNodeStorage;
 
 type InnerTree = SharedBPlusTree<PagedNodeStorage<FilePageStorage>, FilePageStorage>;
 
-/// Embedded database handle.
+/// Handle for managing the trees of an open database.
 ///
-/// Storage is shared via `Arc`, so [`Tree`] handles derived from this `Db` are
-/// independently owned and can be freely sent across threads. They stop
-/// working once the `Db` is closed or dropped; see [`Db::close`].
+/// `Db` creates, opens, renames, drops, and lists trees; a [`Tree`] reads and
+/// writes one tree. Both are handles to the same open database, and it stays
+/// open while `Db` or any `Tree` exists: dropping the `Db` (letting it go out
+/// of scope) releases only this handle, so existing trees keep working but no
+/// trees can be opened or created. When the last handle is dropped the
+/// database closes: it writes its freelist snapshot and releases its file
+/// lock. [`Db::close`] closes explicitly and reports errors that dropping can
+/// only log.
+///
+/// A `Tree` kept elsewhere, such as by a background thread, therefore keeps
+/// the database open and its directory locked.
 pub struct Db {
     database: Arc<Database<FilePageStorage>>,
-    /// Whether dropping this handle writes the freelist snapshot. Always true
-    /// outside tests; [`Db::simulate_crash`] clears it.
-    checkpoint_on_drop: bool,
 }
 
 impl Db {
@@ -44,7 +49,6 @@ impl Db {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Self {
             database: Arc::new(db),
-            checkpoint_on_drop: true,
         })
     }
 
@@ -67,7 +71,7 @@ impl Db {
         Ok(Tree {
             inner: open.tree,
             tree_gate: open.gate,
-            lifecycle: self.database.lifecycle(),
+            _database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -90,7 +94,7 @@ impl Db {
         Ok(Tree {
             inner: open.tree,
             tree_gate: open.gate,
-            lifecycle: self.database.lifecycle(),
+            _database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
         })
@@ -148,55 +152,38 @@ impl Db {
         self.database.format_version()
     }
 
-    /// Closes the database and writes the freelist snapshot, returning any
-    /// I/O error from the snapshot write.
+    /// Closes the database if this is its last handle, returning any error
+    /// from writing the freelist snapshot.
     ///
-    /// From this point every operation on a [`Tree`] handle from this
-    /// database (and on a [`WriteTxn`] not yet committed) returns
-    /// [`ApiError::Closed`]. `close` first waits for writes already in
-    /// progress on other threads, so the snapshot reflects every committed
-    /// write. A [`RangeIter`] created before `close` keeps working until it is
-    /// dropped: it only reads its snapshot.
+    /// Committed writes are already durable; closing only writes the snapshot
+    /// (a hint that speeds up the next open) and releases the file lock.
+    /// Dropping the last handle does the same but can only log a snapshot
+    /// error.
     ///
-    /// The database's file lock is held until the last handle (this `Db`, or
-    /// any [`Tree`] still alive) is dropped, so another process cannot open the
-    /// database while a handle could still read from it.
-    ///
-    /// Dropping a `Db` without calling `close` does the same, but can only
-    /// report a snapshot-write failure on stderr.
-    pub fn close(mut self) -> Result<(), ApiError> {
-        self.checkpoint_on_drop = false;
-        self.database.close_to_operations();
-        self.database
-            .checkpoint_freelist()
-            .map_err(|e| ApiError::Internal(e.to_string()))
+    /// If other handles ([`Tree`]s) are still alive this returns
+    /// [`ApiError::InUse`]: the database stays open, and closes when the last
+    /// of them is dropped.
+    pub fn close(self) -> Result<(), ApiError> {
+        match Arc::try_unwrap(self.database) {
+            Ok(database) => {
+                let result = database
+                    .checkpoint_freelist()
+                    .map_err(|e| ApiError::Internal(e.to_string()));
+                database.skip_snapshot_on_drop();
+                result
+            }
+            Err(_still_shared) => Err(ApiError::InUse),
+        }
     }
 
-    /// Drops the handle the way a crash would: no freelist checkpoint and no
-    /// other shutdown work. Committed data is already durable; only state that
-    /// a clean close would persist is lost. Releases the database lock once
-    /// the last [`Tree`] handle is also dropped, so tests can reopen the same
-    /// directory in-process.
+    /// Drops the handle the way a crash would: the freelist snapshot is never
+    /// written, even when the last handle goes. Committed data is already
+    /// durable. The database (and its lock) is released once every [`Tree`]
+    /// handle is dropped too, so tests can reopen the directory in-process.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn simulate_crash(mut self) {
-        self.checkpoint_on_drop = false;
-        // Like a crashed process, surviving handles must not write.
-        self.database.close_to_operations();
-    }
-}
-
-impl Drop for Db {
-    fn drop(&mut self) {
-        if !self.checkpoint_on_drop {
-            return;
-        }
-        self.database.close_to_operations();
-        // Best-effort freelist checkpoint; nothing useful to do with the error
-        // since Drop can't propagate it. Use `Db::close()` for error handling.
-        if let Err(e) = self.database.checkpoint_freelist() {
-            eprintln!("warning: failed to checkpoint freelist on drop: {e}");
-        }
+    pub fn simulate_crash(self) {
+        self.database.skip_snapshot_on_drop();
     }
 }
 
@@ -211,9 +198,9 @@ where
     V: ValueCodec,
 {
     inner: InnerTree,
-    /// Shared with the database: keeps its file lock held while this handle
-    /// exists, and carries the gate that rejects operations after close.
-    lifecycle: Arc<Lifecycle>,
+    /// Keeps the database open (and its file lock held) while this handle
+    /// exists; never read.
+    _database: Arc<Database<FilePageStorage>>,
     /// Shared by every handle to this tree; closed by `Db::drop_tree`.
     tree_gate: Arc<WriteGate>,
     _k: PhantomData<fn() -> K>,
@@ -225,17 +212,14 @@ where
     K: KeyCodec,
     V: ValueCodec,
 {
-    /// Enters the database and tree write gates for one write; hold the
-    /// returned guards until the write has committed.
-    fn begin_write(&self) -> Result<(WriteGuard<'_>, WriteGuard<'_>), ApiError> {
-        let db = self.lifecycle.begin_write()?;
-        let tree = self.tree_gate.enter().map_err(|_| ApiError::TreeDropped)?;
-        Ok((db, tree))
+    /// Enters the tree's write gate for one write; hold the returned guard
+    /// until the write has committed. Fails once the tree is dropped.
+    fn begin_write(&self) -> Result<WriteGuard<'_>, ApiError> {
+        Ok(self.tree_gate.enter()?)
     }
 
-    /// Fails if the database is closed or the tree has been dropped.
+    /// Fails if the tree has been dropped.
     fn check_open(&self) -> Result<(), ApiError> {
-        self.lifecycle.check_open()?;
         if self.tree_gate.is_closed() {
             return Err(ApiError::TreeDropped);
         }

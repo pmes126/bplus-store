@@ -8,8 +8,16 @@ releases will not break.
 
 ## Known bugs
 
-A 1.0 blocker.
+Both are 1.0 blockers.
 
+- [ ] **A failed fsync leaves an undurable commit visible.** The commit publishes
+  its root by CAS before flushing; if an `fdatasync` then fails, `try_commit`
+  returns `CommitError::Storage` but the new root stays published (asserted by
+  `flush_failure_after_cas_keeps_published_state`). The caller sees a failed
+  write that readers can see, later commits build on it, and after a restart it
+  may or may not exist. Retrying the fsync is unsafe: after a failure the kernel
+  may have dropped the dirty pages and still report a later fsync as successful
+  (PostgreSQL's "fsyncgate", 2018). Fix: fail-stop (below).
 - [ ] **The previous root page leaks on every commit.**
   `propagate_node_update` reclaims each replaced child but not the old root,
   and `write_and_propagate` does not reclaim the old leaf when it is the root.
@@ -60,6 +68,15 @@ the re-entrancy of the current registry (a per-thread depth).
   lower modules, as was done for `tree_spec`.
 
 ## Path to 1.0
+
+- [ ] **Fail-stop on fatal errors.** On a failed `fdatasync`, or corruption found
+  at runtime (an undecodable node, and later a page checksum mismatch), the
+  database poisons itself: every operation returns `ApiError::Poisoned` until it
+  is reopened, which runs recovery. Implement by closing every tree's gate in the
+  open-tree registry. No flush API is needed: commits are durable when they
+  return, and recovery handles an abrupt exit.
+- [ ] **`Db::poison()`**: the same fail-stop, triggered by the client when it hits
+  an unrecoverable error and wants every handle, on every thread, to stop.
 
 - [ ] **Per-page checksums**, verified by `PagedNodeStorage` on read. Node pages
   are currently unchecked; only the superblock, metadata, manifest records, and

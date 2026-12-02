@@ -15,7 +15,7 @@ pub mod superblock;
 use crate::bplustree::NodeView;
 use crate::bplustree::tree::{BPlusTree, SharedBPlusTree};
 use crate::database::catalog::{Catalog, TreeMeta};
-use crate::database::gate::{Lifecycle, WriteGate};
+use crate::database::gate::WriteGate;
 use crate::database::manifest::ManifestRec;
 use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
@@ -36,6 +36,7 @@ use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use thiserror::Error;
@@ -76,9 +77,12 @@ pub struct Database<S: PageStorage + Send + Sync + 'static> {
     catalog: RwLock<Catalog>,
     format_version: u32,
     base_path: std::path::PathBuf,
-    /// Write gate and exclusive lock file, shared with every `Tree` handle so
-    /// that the lock outlives the `Database` while handles exist.
-    lifecycle: Arc<Lifecycle>,
+    /// Exclusive `flock` on `db.lock`, released when the `Database` is
+    /// dropped, which happens when its last handle (`Db` or `Tree`) goes away.
+    _lock_file: File,
+    /// Whether dropping the `Database` writes the freelist snapshot. Cleared
+    /// when `Db::close` has already written it, and by crash simulation.
+    snapshot_on_drop: AtomicBool,
     /// Trees opened in this process, one entry per tree. Every handle to a tree
     /// shares its entry, so all of them see one committed root and their
     /// commits conflict through one CAS word.
@@ -257,16 +261,9 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         Ok(())
     }
 
-    /// Returns the lifecycle shared with handles to this database.
-    pub(crate) fn lifecycle(&self) -> Arc<Lifecycle> {
-        Arc::clone(&self.lifecycle)
-    }
-
-    /// Closes the database to further operations and waits for writes already
-    /// in progress, so that a freelist snapshot written afterwards cannot go
-    /// stale. Idempotent.
-    pub(crate) fn close_to_operations(&self) {
-        self.lifecycle.close();
+    /// Stops `Drop` from writing the freelist snapshot.
+    pub(crate) fn skip_snapshot_on_drop(&self) {
+        self.snapshot_on_drop.store(false, Ordering::Relaxed);
     }
 
     /// Returns the on-disk format version read from the superblock.
@@ -441,6 +438,21 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     }
 }
 
+/// Shutdown runs when the last handle to the database (`Db` or `Tree`) is
+/// dropped. No handle exists then, so no write can follow the freelist
+/// snapshot; the file lock is released after it, when `_lock_file` drops.
+impl<S: PageStorage + Send + Sync + 'static> Drop for Database<S> {
+    fn drop(&mut self) {
+        if !self.snapshot_on_drop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Drop cannot return the error; `Db::close` reports it instead.
+        if let Err(e) = self.checkpoint_freelist() {
+            eprintln!("warning: failed to write the freelist snapshot: {e}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Superblock helpers
 // ---------------------------------------------------------------------------
@@ -591,7 +603,8 @@ where
         catalog: RwLock::new(catalog),
         format_version,
         base_path: base.to_path_buf(),
-        lifecycle: Arc::new(Lifecycle::new(lock_file)),
+        _lock_file: lock_file,
+        snapshot_on_drop: AtomicBool::new(true),
         open_trees: Mutex::new(HashMap::new()),
     })
 }

@@ -51,17 +51,19 @@ pub enum ApiError {
     /// Write transaction exceeded its retry budget.
     #[error("transaction aborted after exhausting retries")]
     TxnAborted,
-    /// The database was closed; handles obtained from it no longer work.
-    #[error("database is closed")]
-    Closed,
     /// The tree was dropped; handles to it no longer work.
     #[error("tree has been dropped")]
     TreeDropped,
+    /// [`Db::close`](crate::api::Db::close) was called while other handles
+    /// to the database were alive; it closes when the last one is dropped.
+    #[error("database is still in use by other handles")]
+    InUse,
 }
 
+/// The only gate is a tree's, closed by `drop_tree`.
 impl From<crate::database::gate::Closed> for ApiError {
     fn from(_: crate::database::gate::Closed) -> Self {
-        ApiError::Closed
+        ApiError::TreeDropped
     }
 }
 
