@@ -89,6 +89,14 @@ Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/byte
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Commit retries up to 10 times on
 conflict, then returns `ApiError::TxnAborted`.
 
+**Handles.** Every handle to a tree (each `open_tree` or `create_tree` result) shares one
+committed root, so handles see each other's writes and their commits conflict and retry
+rather than overwrite each other.
+
+**Dropping a tree.** After `db.drop_tree(name)`, operations on that tree's handles return
+`ApiError::TreeDropped`. `drop_tree` waits for writes in progress on the tree; a `RangeIter`
+created before the drop can still be read to the end.
+
 **Closing.** After `db.close()` or dropping the `Db`, every `Tree` operation returns
 `ApiError::Closed`. `close()` waits for writes in progress, then writes the freelist
 snapshot. A `RangeIter` created before close can still be read. The file lock is held until
@@ -219,6 +227,8 @@ storage, LMDB or redb.
 - Key codecs must preserve order, or range scans return wrong results.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
 - Reopening a directory fails while any `Tree` handle from a closed `Db` is still alive.
+- Heavy contention on one tree can make a commit exhaust its retries
+  (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the
   loop is a separate commit, so read-modify-write based on iterator values can lose a
   concurrent update to the same key. Prefer staging changes in a `WriteTxn` and

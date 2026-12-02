@@ -54,6 +54,9 @@ pub enum ApiError {
     /// The database was closed; handles obtained from it no longer work.
     #[error("database is closed")]
     Closed,
+    /// The tree was dropped; handles to it no longer work.
+    #[error("tree has been dropped")]
+    TreeDropped,
 }
 
 impl From<crate::database::gate::Closed> for ApiError {
