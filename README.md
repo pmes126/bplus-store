@@ -1,6 +1,7 @@
 # bplus_store
 
-> Status: **beta**. The public API is stable; internal storage traits may change.
+> Status: **pre-1.0**. The public API and on-disk format may still change; the 1.0
+> checklist is in [ROADMAP.md](ROADMAP.md).
 > License: **MIT OR Apache-2.0**
 
 An embedded, copy-on-write **B+-tree** key-value store in Rust: synchronous, in-process,
@@ -107,7 +108,7 @@ affects the snapshot (a hint for the next open) and the lock. `db.close()` close
 and returns snapshot errors that `drop` can only log; it returns `ApiError::InUse` if other
 handles are still alive.
 
-**Fail-stop.** If a commit's `fdatasync` fails, the database stops: that write and every
+**Fail-stop.** If a commit's `fdatasync` or metadata write fails, the database stops: that write and every
 later operation on every handle return `ApiError::Poisoned` until the database is reopened,
 which recovers the last durable state. `close` then writes no snapshot and returns
 `Poisoned` too. `db.poison(reason)` stops it the same way on request.
@@ -117,14 +118,15 @@ There is no flush call; commits are durable when they return.
 
 ## Concurrency
 
-**Writers.** A write captures the tree's committed `(root, height, txn_id)` word, applies
-its changes to COW copies, and publishes the new root with `compare_exchange` on an
-`AtomicU128`. If another writer published first, it rebases on the new root and retries.
+**Writers.** A commit pins the epoch, loads the tree's committed `(root, height, txn_id)`
+word, applies its changes to COW copies, and publishes the new root with `compare_exchange`
+on an `AtomicU128`. If another writer published first, it replays on the new root and
+retries.
 The monotonic `txn_id` makes the CAS ABA-safe.
 
-**Readers.** A reader pins the current epoch and walks an immutable snapshot; it never
-blocks writers. Writers retire replaced pages with the commit epoch, and a page is freed
-only when no reader is pinned at or before it. Pins are re-entrant: a `get` or `put` on any
+**Readers.** A reader pins the current epoch, then reads the root and walks an immutable
+snapshot; it never blocks writers. Writers retire replaced pages with the commit epoch, and
+a page is freed only when no reader pinned before that epoch is still pinned. Pins are re-entrant: a `get` or `put` on any
 tree of the same database, issued inside a `RangeIter` loop on the same thread (e.g. looking
 up a related key in another tree), keeps the iterator's snapshot protected. Pin and unpin
 take a mutex.
@@ -167,7 +169,8 @@ Allocator state is not written on commit; it is restored on open (below).
      CRC-32C) and its page IDs are valid (not reserved, below the high-water mark, unique,
      not metadata pages).
    - Otherwise rebuilt: every page not reachable from a committed root and not a metadata
-     page is free. A tree that cannot be walked fails the open with a corruption error.
+     page is free. A tree that cannot be walked fails the open with a corruption error. A
+     tree with unreadable metadata is skipped: its pages become free and the tree is lost.
    - The snapshot is deleted (and the directory fsynced) before any allocation, so a stale
      snapshot cannot survive a later crash.
 
@@ -192,7 +195,7 @@ examples/             # bytes_api, typed_api, concurrent_web_store, example
 benches/              # insert, contention, epoch, metrics (Criterion)
 ```
 
-Layers, bottom to top: page → storage → database → bplustree → api.
+Layers, bottom to top: page → storage → bplustree → database → api.
 
 ---
 
@@ -240,6 +243,8 @@ storage, LMDB or redb.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
+- `len()` can undercount while several threads write to the same tree (a known bug, see
+  [ROADMAP.md](ROADMAP.md#known-bugs)); the keys themselves are all there.
 - Heavy contention on one tree can make a commit exhaust its retries
   (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the

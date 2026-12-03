@@ -33,7 +33,7 @@ use crate::storage::paged_node_storage::PagedNodeStorage;
 use crate::storage::{NodeStorage, PageStorage};
 use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -355,6 +355,18 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .collect()
     }
 
+    /// Returns the two metadata slot pages of the tree named `name`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn meta_pages(&self, name: &str) -> (u64, u64) {
+        let cat = self.catalog.read().unwrap();
+        let meta = cat
+            .metas
+            .values()
+            .find(|m| m.name == name)
+            .expect("tree exists");
+        (meta.meta_a, meta.meta_b)
+    }
+
     /// Returns the committed root page of the tree named `name`; for testing only.
     #[cfg(test)]
     pub(crate) fn committed_root(&self, name: &str) -> u64 {
@@ -443,6 +455,23 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 .ok_or_else(|| DatabaseError::NotFound("tree not found".into()))?
         };
 
+        // Dropping frees every page reachable from the tree's committed root, and
+        // only its metadata says which root that is. Refuse while nothing has
+        // changed if it is unreadable: the catalog's root is from the last open
+        // or from the manifest, and once replaced its pages may be reused by
+        // other trees.
+        MetadataManager::read_active_meta(
+            self.meta_storage.as_ref(),
+            tree_meta.meta_a,
+            tree_meta.meta_b,
+        )
+        .map_err(|e| {
+            DatabaseError::Corruption(format!(
+                "dropping tree {}: unreadable metadata: {e}",
+                tree_meta.name
+            ))
+        })?;
+
         let gate = self
             .open_trees
             .lock()
@@ -468,22 +497,22 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         }
 
         // With the gate drained, the durable metadata holds the last committed
-        // root.
-        let committed_root = MetadataManager::read_active_meta(
+        // root; commits may have landed since the check above, so read it again.
+        // It was readable then; if it no longer is, leave the node pages
+        // allocated rather than walk a guessed root.
+        if let Ok(meta) = MetadataManager::read_active_meta(
             self.meta_storage.as_ref(),
             tree_meta.meta_a,
             tree_meta.meta_b,
-        )
-        .map(|m| m.root_node_id)
-        .unwrap_or(tree_meta.root_id);
-
-        let node_pages = collect_tree_pages(self.node_storage.as_ref(), committed_root)?;
-        let retire_epoch = self.epoch_mgr.advance();
-        for page_id in node_pages {
-            self.epoch_mgr.add_reclaim_candidate(retire_epoch, page_id);
-        }
-        for page_id in self.epoch_mgr.reclaim(self.epoch_mgr.oldest_active()) {
-            self.node_storage.free_node(page_id)?;
+        ) {
+            let node_pages = collect_tree_pages(self.node_storage.as_ref(), meta.root_node_id)?;
+            let retire_epoch = self.epoch_mgr.advance();
+            for page_id in node_pages {
+                self.epoch_mgr.add_reclaim_candidate(retire_epoch, page_id);
+            }
+            for page_id in self.epoch_mgr.reclaim(self.epoch_mgr.oldest_active()) {
+                self.node_storage.free_node(page_id)?;
+            }
         }
 
         self.meta_storage.free_page(tree_meta.meta_a)?;
@@ -646,6 +675,10 @@ where
         sb.version
     };
 
+    // Trees whose metadata cannot be read. Their catalog root is the manifest's
+    // initial root, which a later commit freed and may have reused, so it must
+    // not be walked.
+    let mut unreadable_meta = HashSet::new();
     let (catalog, manifest) = if is_fresh {
         let cat = Catalog::new();
         let manifest = ManifestWriter::open(&manifest_path, 0)?;
@@ -655,13 +688,20 @@ where
         let (mut catalog, last_seq) = replay_manifest(&mut reader)?;
 
         // Reconcile catalog with metadata pages (source of truth after crash).
-        for meta in catalog.metas.values_mut() {
-            if let Ok(page) =
-                MetadataManager::read_active_meta(storage.as_ref(), meta.meta_a, meta.meta_b)
-            {
-                meta.root_id = page.root_node_id;
-                meta.height = page.height;
-                meta.size = page.size;
+        for (id, meta) in catalog.metas.iter_mut() {
+            match MetadataManager::read_active_meta(storage.as_ref(), meta.meta_a, meta.meta_b) {
+                Ok(page) => {
+                    meta.root_id = page.root_node_id;
+                    meta.height = page.height;
+                    meta.size = page.size;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: tree {}: unreadable metadata ({e}); its pages are treated as free",
+                        meta.name
+                    );
+                    unreadable_meta.insert(*id);
+                }
             }
         }
 
@@ -674,6 +714,7 @@ where
             storage.as_ref(),
             node_storage.as_ref(),
             &catalog,
+            &unreadable_meta,
             &data_path,
             &base.join("freelist.snapshot"),
             base,
@@ -708,7 +749,9 @@ where
 ///    its freelist is used.
 /// 3. Otherwise the freelist is rebuilt by walking every tree from its
 ///    committed root ([`rebuild_freelist`]). If a tree cannot be walked, the
-///    open fails with [`DatabaseError::Corruption`].
+///    open fails with [`DatabaseError::Corruption`]. A tree with unreadable
+///    metadata is not walked: its node pages become free and the tree is
+///    lost (it can be neither opened nor dropped).
 /// 4. The snapshot is deleted, and the deletion made durable, before any page
 ///    is allocated. A snapshot can then only exist if the previous session
 ///    closed cleanly, so a stale one can never be loaded after a crash.
@@ -716,6 +759,7 @@ fn recover_page_allocator<S: PageStorage + Send + Sync + 'static>(
     storage: &S,
     node_storage: &PagedNodeStorage<S>,
     catalog: &Catalog,
+    unreadable_meta: &HashSet<TreeId>,
     data_path: &Path,
     snapshot_path: &Path,
     base: &Path,
@@ -748,8 +792,14 @@ fn recover_page_allocator<S: PageStorage + Send + Sync + 'static>(
         Some(restored) => restored,
         None => {
             let high_water = file_pages.max(first_allocatable);
-            let freelist = rebuild_freelist(node_storage, catalog, first_allocatable, high_water)
-                .map_err(|reason| {
+            let freelist = rebuild_freelist(
+                node_storage,
+                catalog,
+                unreadable_meta,
+                first_allocatable,
+                high_water,
+            )
+            .map_err(|reason| {
                 DatabaseError::Corruption(format!("rebuilding the freelist: {reason}"))
             })?;
             (high_water, freelist)
@@ -809,16 +859,21 @@ fn check_snapshot_ids(
 /// Uses each tree's root as reconciled from its active metadata slot.
 /// Fails if a walk reads a node it cannot decode, or finds a page id
 /// outside the valid range or already claimed by another node or metadata page.
+///
+/// Trees in `unreadable_meta` keep their metadata pages but are not walked:
+/// without metadata their root is unknown (the catalog only has the initial
+/// root, which may now belong to another tree), so their node pages are free.
 fn rebuild_freelist<S: PageStorage + Send + Sync + 'static>(
     node_storage: &PagedNodeStorage<S>,
     catalog: &Catalog,
+    unreadable_meta: &HashSet<TreeId>,
     first_allocatable: u64,
     high_water: u64,
 ) -> Result<Vec<u64>, String> {
     let in_range = |id: u64| (first_allocatable..high_water).contains(&id);
     let mut live = PageBitmap::new(first_allocatable, high_water);
 
-    for meta in catalog.metas.values() {
+    for (id, meta) in &catalog.metas {
         for page in [meta.meta_a, meta.meta_b] {
             if !in_range(page) {
                 return Err(format!(
@@ -834,6 +889,9 @@ fn rebuild_freelist<S: PageStorage + Send + Sync + 'static>(
             }
         }
 
+        if unreadable_meta.contains(id) {
+            continue;
+        }
         let mut stack = vec![meta.root_id];
         while let Some(node_id) = stack.pop() {
             if !in_range(node_id) {

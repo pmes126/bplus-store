@@ -149,12 +149,18 @@ while removing a tree, so a tree being dropped cannot be re-registered.
 
 ### Dropping a tree
 
+0. Read the tree's metadata. If it is unreadable, refuse with `DatabaseError::Corruption`
+   and change nothing: only the metadata names the committed root, and the catalog's root
+   (from the last open, or the manifest's initial root) has since been replaced, so its
+   pages may belong to other trees.
 1. Close the tree's gate and wait for its in-flight writes; later operations on its handles
    return `ApiError::TreeDropped`.
 2. Append `DeleteTree` to the manifest and fsync.
 3. Remove the tree from the catalog and the registry.
-4. Retire its node pages through the epoch manager, like pages replaced by a commit, so an
-   iterator already open on the tree reads its snapshot to the end.
+4. Re-read the metadata (commits may have landed since step 0) and retire the node pages
+   reachable from its root through the epoch manager, like pages replaced by a commit, so
+   an iterator already open on the tree reads its snapshot to the end. If the metadata has
+   become unreadable since step 0, the node pages are left allocated rather than guessed.
 5. Free its two metadata pages (only the tree's own commits write them, and its gate is
    closed).
 
@@ -286,9 +292,9 @@ two entries always fit and every split yields two non-empty halves.
 Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 
 ```
-1. Load the committed word (Acquire).
-2. Replay staged writes on COW copies.
-3. CAS the committed word (SeqCst).
+1. Pin the epoch, then load the committed word (Acquire).
+2. Replay staged writes on COW copies from that word's root; unpin.
+3. CAS the committed word (SeqCst), expecting the word loaded in step 1.
    ├─ success: fdatasync node pages → write metadata if newest (ordering guard) → fdatasync
    │           → advance epoch → reclaim pages no reader can see
    │           (any failure here: CommitError::NotDurable, see Fail-stop)
@@ -302,6 +308,8 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
   x86-64 and AArch64 have one.
 - `SeqCst` on the CAS is stronger than needed; it is off the hot path and keeps the
   ordering obvious.
+- Optimistic commits suit low contention. Writers to the same tree that collide redo
+  their work; writers to different trees never collide.
 
 ### Metadata ordering
 
@@ -320,8 +328,6 @@ fsync; writers on different trees never share it.
 
 Slots alternate per write rather than by `txn_id` parity: with skips, parity could send two
 writes in a row to one slot, and a torn write would then destroy the last good record.
-- Optimistic commits suit low contention. Writers to the same tree that collide redo
-  their work; writers to different trees never collide.
 
 ### Durability
 
@@ -379,8 +385,8 @@ next commit: no reader pinned
   read before the pin is unprotected: a commit can retire and free its pages in between.
 - A commit advances the epoch, then retires the pages it replaced at the new epoch, so
   they are always tagged later than any reader that could still see them.
-- After each commit, pages retired at or before the oldest pinned epoch (the current epoch
-  when no reader is pinned) are freed and evicted from the cache.
+- After each commit, and once more at close, pages retired at or before the oldest pinned
+  epoch (the current epoch when no reader is pinned) are freed and evicted from the cache.
 
 Registry: `Mutex<HashMap<ThreadId, ReaderEntry>>`, where an entry is the thread's first
 pinned epoch and a pin depth. The epoch load and registration happen under the same lock,
@@ -473,7 +479,9 @@ in SQLite, LMDB, and RocksDB.
      high-water mark that is neither reached nor a metadata page is free. Liveness is
      tracked in a bitmap (`PageBitmap`). An undecodable node, an out-of-range ID, or a page
      reached twice (two parents or a cycle) fails the open with
-     `DatabaseError::Corruption`, before anything is written.
+     `DatabaseError::Corruption`, before anything is written. A tree whose metadata is
+     unreadable is not walked: the catalog only has its initial root, which commits have
+     freed and another tree may now use. Its node pages become free and the tree is lost.
    - **Delete the snapshot** and fsync the directory before the first allocation, so a
      snapshot exists only after a clean close.
 
@@ -504,23 +512,25 @@ and short string values, one `put` per entry:
 
 | Entries | Height | Disk (KB) | Data (KB) | Space amp | Bytes/entry |
 |---------|--------|-----------|-----------|-----------|-------------|
-| 100 | 2 | 496 | 1.4 | 365× | 5,080 |
-| 1,000 | 2 | 4,208 | 14.5 | 289× | 4,309 |
-| 5,000 | 3 | 20,732 | 77.0 | 269× | 4,246 |
-| 25,000 | 3 | 103,308 | 404.2 | 256× | 4,232 |
+| 100 | 2 | 96 | 1.4 | 71× | 984 |
+| 1,000 | 2 | 208 | 14.5 | 14× | 213 |
+| 5,000 | 3 | 728 | 77.0 | 9.5× | 149 |
+| 25,000 | 3 | 3,304 | 404.2 | 8.2× | 135 |
 
-**These figures predate the fix for the root-page leak** (ROADMAP): every commit leaks its
-previous root page, and one `put` is one commit, which matches the ~4 KB per entry. Remeasure
-after that fix. For reference, typical space amplification is 10–30× for LSM trees, 2–5×
-for in-place B-trees with a WAL, and 3–10× for COW B-trees such as LMDB.
+Small databases are dominated by fixed costs: 16 reserved pages (64 KB) and two metadata
+pages per tree. Until the root-page leak was fixed, every commit also leaked its previous
+root, about 4 KB per `put` (269× at 5,000 entries, 256× at 25,000). For reference, typical
+space amplification is 10–30× for LSM trees, 2–5× for in-place B-trees with a WAL, and
+3–10× for COW B-trees such as LMDB.
 
 Other contributors:
 
 - Whole-page writes, even for small entries.
 - O(height) page copies per commit.
 - `data.db` never shrinks; freed pages are only reused.
-- A single large `WriteTxn` accumulates every intermediate copy until its one commit
-  (measured ~677× for 5,000 keys, against ~269× for 5,000 single puts).
+- A single large `WriteTxn` frees the pages its own splits replace only after its one
+  commit, so they take file space until then (17.6× for one 5,000-key transaction,
+  against 9.5× for 5,000 single puts).
 
 A bulk-load or merge-rebuild path for large sorted batches (pack leaves left to right,
 build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and ~6.7× for

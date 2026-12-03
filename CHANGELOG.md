@@ -14,6 +14,8 @@ path to a stable 1.0.0.
   database: every operation on every handle returns `ApiError::Poisoned` until it
   is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
+- `ApiError::TreeDropped`, `ApiError::InUse`.
+- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
@@ -35,6 +37,24 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Fixed
+- **The previous root page leaked on every commit.** Replaced pages were
+  retired by their parent's update, so the root, which has none, never was:
+  not when rewritten, split, or copied by an ancestor update, at any height.
+  The file grew by about one page per commit. Each of those paths now retires
+  the old root, including one staged earlier in the same transaction. 5,000
+  single puts now take 728 KB instead of 20.7 MB (space amplification 9.5×
+  instead of 269×).
+- **`drop_tree` with unreadable metadata freed pages from a stale root.** It fell
+  back to the catalog's root (from the last open, or the manifest's initial
+  root), whose pages may since have been reused by other trees, and freed them.
+  With old roots now reclaimed this could hit any tree. `drop_tree` now refuses
+  with `DatabaseError::Corruption` and changes nothing.
+- **A freelist rebuild walked stale roots.** After a crash, a tree with
+  unreadable metadata (one torn slot is enough) was walked from the manifest's
+  initial root. With old roots reclaimed, that page may belong to another tree,
+  and the whole open failed with "reached twice". The rebuild now skips such a
+  tree: the database opens, other trees are intact, and the damaged tree's
+  pages are freed.
 - **Concurrent writers on one tree could walk freed pages.** `WriteTransaction`
   read its base word and root when created, and again before each retry, without
   an epoch pin. A commit landing before the pin could free and reuse that root's
@@ -88,18 +108,13 @@ path to a stable 1.0.0.
   *Changed*).
 - Superblock and snapshot version errors no longer say "manifest".
 - **Nested epoch pins.** A `get` or `put` on any tree inside a `RangeIter` loop on
-  the same thread (e.g. a lookup in a related tree) unregistered the iterator, so commits could reclaim pages it was still
-  reading: it returned values written after its snapshot and could stop early.
+  the same thread (e.g. a lookup in a related tree) unregistered the iterator, so
+  commits could reclaim pages it was still reading: it returned values written
+  after its snapshot and could stop early.
   Pins are now re-entrant (per-thread depth; the oldest epoch is kept).
 - `cache_concurrent_read_write` no longer fails when a reader thread is scheduled after
   the writer finishes, and now fails on a missing key or read error instead of
   skipping them.
-
-### Added
-- `ApiError::TreeDropped`, `ApiError::InUse`.
-- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
-- `loom-model` crate modelling the commit publish protocol (branch
-  `CASPtrPlusGeneration`, not yet on `main`).
 
 ## [0.7.2] - 2026-11-01
 ### Fixed

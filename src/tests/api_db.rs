@@ -1112,8 +1112,10 @@ fn rebuilt_freelist_is_exactly_the_unreachable_pages() {
         accounted, expected,
         "every page below the high-water mark must be either live or free"
     );
+    // Mostly the dropped tree and the pages freed in memory before the crash.
+    // (Before roots were reclaimed, leaked roots added about one per commit.)
     assert!(
-        free.len() > 100,
+        free.len() > 50,
         "COW garbage and the dropped tree should yield many free pages, got {}",
         free.len()
     );
@@ -1933,5 +1935,281 @@ fn close_frees_pages_still_deferred() {
             "deferred page {page} missing from the freelist"
         );
         assert!(!live.contains(page), "deferred page {page} is live");
+    }
+}
+
+/// Reopens `dir` from its freelist snapshot and checks that every page below
+/// the high-water mark is exactly one of live (reachable or a metadata page)
+/// or free. A leaked page is neither; a page freed twice is listed twice or
+/// is also live.
+fn assert_every_page_accounted(dir: &std::path::Path, phase: &str) {
+    assert!(
+        dir.join("freelist.snapshot").exists(),
+        "{phase}: expected a clean close"
+    );
+    let db = database::open::<FilePageStorage, _>(dir).unwrap();
+    let (high_water, free) = db.allocator_state();
+    let live = db.live_pages();
+    let free_set: std::collections::HashSet<u64> = free.iter().copied().collect();
+    assert_eq!(free.len(), free_set.len(), "{phase}: a page is free twice");
+    let both: Vec<_> = free_set.intersection(&live).collect();
+    assert!(
+        both.is_empty(),
+        "{phase}: live pages on the freelist: {both:?}"
+    );
+    let first_allocatable = 16;
+    let mut leaked: Vec<u64> = (first_allocatable..high_water)
+        .filter(|p| !live.contains(p) && !free_set.contains(p))
+        .collect();
+    leaked.sort_unstable();
+    assert!(
+        leaked.is_empty(),
+        "{phase}: {} of {} pages leaked, first {:?}",
+        leaked.len(),
+        high_water - first_allocatable,
+        &leaked[..leaked.len().min(10)]
+    );
+}
+
+/// Every path that replaces the root must retire the old one: a root leaf
+/// rewritten, a root leaf split, an internal root copied or split, a root
+/// staged earlier in the same transaction, and a root collapse.
+#[test]
+fn clean_close_accounts_for_every_page() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let open = || Db::open(path).unwrap();
+
+    // Height 1: the root is a leaf, rewritten by every put and delete.
+    {
+        let db = open();
+        let t = db.create_tree::<u64, String>("t", 4).unwrap();
+        for k in 0..3u64 {
+            t.put(&k, &format!("v{k}")).unwrap();
+            t.put(&k, &format!("w{k}")).unwrap();
+        }
+        t.delete(&0).unwrap();
+        assert_eq!(t.height(), 1);
+    }
+    assert_every_page_accounted(path, "root leaf");
+
+    // Order 4 grows the tree to several levels: root leaf split, internal root
+    // copies, and internal root splits.
+    {
+        let db = open();
+        let t = db.open_tree::<u64, String>("t").unwrap();
+        for k in 0..3_000u64 {
+            t.put(&k, &format!("v{k}")).unwrap();
+        }
+        for k in (0..3_000u64).step_by(7) {
+            t.put(&k, &format!("{:>100}", k)).unwrap();
+        }
+        assert!(t.height() >= 5, "height {}", t.height());
+    }
+    assert_every_page_accounted(path, "growth");
+
+    // One transaction: later ops rewrite or split a root staged by earlier ones.
+    {
+        let db = open();
+        let t = db.open_tree::<u64, String>("t").unwrap();
+        let mut txn = t.txn();
+        for k in 10_000..12_000u64 {
+            txn.insert(&k, &format!("x{k}"));
+        }
+        txn.commit().unwrap();
+        let fresh = db.create_tree::<u64, String>("fresh", 4).unwrap();
+        let mut txn = fresh.txn();
+        for k in 0..500u64 {
+            txn.insert(&k, &format!("y{k}"));
+        }
+        txn.commit().unwrap();
+        assert!(fresh.height() >= 3);
+    }
+    assert_every_page_accounted(path, "multi-op transactions");
+
+    // Deleting everything collapses the root level by level.
+    {
+        let db = open();
+        let t = db.open_tree::<u64, String>("t").unwrap();
+        let keys: Vec<u64> = (0..3_000u64).chain(10_000..12_000).collect();
+        for k in &keys {
+            t.delete(k).unwrap();
+        }
+        assert!(t.is_empty());
+        assert_eq!(t.height(), 1);
+    }
+    assert_every_page_accounted(path, "root collapse");
+
+    // The emptied tree still has a root (an empty leaf) and grows again from it.
+    {
+        let db = open();
+        let t = db.open_tree::<u64, String>("t").unwrap();
+        assert!(t.is_empty());
+        assert_eq!(t.get(&1).unwrap(), None);
+        for k in 0..200u64 {
+            t.put(&k, &format!("z{k}")).unwrap();
+        }
+        assert_eq!(t.len(), 200);
+        assert_eq!(t.get(&199).unwrap().as_deref(), Some("z199"));
+    }
+    assert_every_page_accounted(path, "refill after empty");
+
+    // Concurrent writers on one tree: commits that lose the CAS are retried.
+    {
+        let db = open();
+        let t = std::sync::Arc::new(db.create_tree::<u64, String>("c", 8).unwrap());
+        let hs: Vec<_> = (0..4u64)
+            .map(|w| {
+                let t = t.clone();
+                std::thread::spawn(move || {
+                    for k in w * 300..(w + 1) * 300 {
+                        loop {
+                            match t.put(&k, &format!("c{k}")) {
+                                Ok(()) => break,
+                                Err(crate::api::ApiError::TxnAborted) => continue,
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        // Not `len()`: it undercounts under concurrent writers (ROADMAP).
+        for k in 0..1_200u64 {
+            assert_eq!(t.get(&k).unwrap(), Some(format!("c{k}")), "key {k}");
+        }
+    }
+    assert_every_page_accounted(path, "concurrent writers");
+}
+
+/// Rewriting the same keys must reuse pages, not grow the file: each commit
+/// retires as many pages as it writes, the root included.
+#[test]
+fn steady_updates_keep_file_size_bounded() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let big = db.create_tree::<u64, String>("big", 64).unwrap();
+    let tiny = db.create_tree::<u64, String>("tiny", 64).unwrap();
+    let file_len = || std::fs::metadata(dir.path().join("data.db")).unwrap().len();
+    let round = |r: u64| {
+        for k in 0..1_000u64 {
+            big.put(&k, &format!("r{r}-{k}")).unwrap();
+        }
+        // Height 1: every put rewrites the root leaf.
+        for k in 0..5u64 {
+            tiny.put(&k, &format!("r{r}-{k}")).unwrap();
+        }
+    };
+    round(0);
+    round(1);
+    let warm = file_len();
+    for r in 2..6 {
+        round(r);
+    }
+    let grown = (file_len() - warm) / crate::layout::PAGE_SIZE as u64;
+    // Before the fix: about 4,000 pages (one leaked root per commit).
+    assert!(
+        grown <= 8,
+        "file grew by {grown} pages over 4 rounds of updates"
+    );
+}
+
+/// With unreadable metadata, `drop_tree` cannot know the tree's committed root.
+/// The catalog's root is from the last open (or the manifest's initial root),
+/// long replaced, and its pages may now belong to other trees: freeing from it
+/// would corrupt them. The drop must be refused with nothing changed.
+/// A crash leaves no freelist snapshot, so open rebuilds the freelist by
+/// walking the trees. A tree whose metadata is unreadable must not be walked
+/// from the manifest's initial root: commits have freed that page, and
+/// another tree may now use it.
+#[test]
+fn crash_with_unreadable_metadata_opens_and_keeps_other_trees() {
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 8).unwrap();
+        let b = db.create_tree::<u64, String>("b", 8).unwrap();
+        for k in 0..500u64 {
+            a.put(&k, &format!("a{k}")).unwrap();
+            b.put(&k, &format!("b{k}")).unwrap();
+        }
+    }
+    let (meta_a, _) = {
+        let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
+        db.skip_snapshot_on_drop();
+        db.meta_pages("a")
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    file.write_all_at(&[0xAB; 64], meta_a * crate::layout::PAGE_SIZE as u64)
+        .unwrap();
+    drop(file);
+
+    let db = Db::open(dir.path()).unwrap();
+    assert!(db.open_tree::<u64, String>("a").is_err());
+    // Writes allocate from the rebuilt freelist; none may land on b's pages.
+    let b = db.open_tree::<u64, String>("b").unwrap();
+    for k in 0..500u64 {
+        b.put(&(k + 1_000), &"new".to_string()).unwrap();
+    }
+    let c = db.create_tree::<u64, String>("c", 8).unwrap();
+    for k in 0..500u64 {
+        c.put(&k, &format!("c{k}")).unwrap();
+    }
+    for k in 0..500u64 {
+        assert_eq!(b.get(&k).unwrap(), Some(format!("b{k}")), "b key {k}");
+        assert_eq!(c.get(&k).unwrap(), Some(format!("c{k}")), "c key {k}");
+    }
+}
+
+#[test]
+fn drop_tree_with_unreadable_metadata_is_refused() {
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 8).unwrap();
+        let b = db.create_tree::<u64, String>("b", 8).unwrap();
+        for k in 0..500u64 {
+            a.put(&k, &format!("a{k}")).unwrap();
+            b.put(&k, &format!("b{k}")).unwrap();
+        }
+    }
+    // Reopen from the snapshot (no tree walk), then damage one slot of `a`.
+    let (meta_a, _) = database::open::<FilePageStorage, _>(dir.path())
+        .unwrap()
+        .meta_pages("a");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    file.write_all_at(&[0xAB; 64], meta_a * crate::layout::PAGE_SIZE as u64)
+        .unwrap();
+    drop(file);
+
+    let db = Db::open(dir.path()).unwrap();
+    match db.drop_tree("a") {
+        Err(crate::api::ApiError::Internal(msg)) => {
+            assert!(msg.contains("unreadable metadata"), "{msg}")
+        }
+        other => panic!("expected the drop to be refused, got {other:?}"),
+    }
+    assert!(
+        db.list_trees().contains(&"a".to_string()),
+        "a must still exist"
+    );
+
+    let b = db.open_tree::<u64, String>("b").unwrap();
+    for k in 0..500u64 {
+        b.put(&(k + 1_000), &"new".to_string()).unwrap();
+    }
+    for k in 0..500u64 {
+        assert_eq!(b.get(&k).unwrap(), Some(format!("b{k}")), "b key {k}");
     }
 }
