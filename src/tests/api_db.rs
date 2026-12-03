@@ -1893,40 +1893,45 @@ fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
     }
 }
 
+/// Pages retired while a reader was pinned stay deferred until a later
+/// commit's reclaim pass. If none runs before close, the close must free them
+/// into the snapshot: a valid snapshot means the next open does not walk the
+/// trees, so they would otherwise never be reused.
 #[test]
-fn probe_four_writers_one_handle() {
-    let (mut fails, mut first) = (0, None);
-    let rounds: u64 = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
-    for _ in 0..rounds {
-        let dir = TempDir::new().unwrap();
+fn close_frees_pages_still_deferred() {
+    let dir = TempDir::new().unwrap();
+    let deferred = {
         let db = Db::open(dir.path()).unwrap();
-        let tree = std::sync::Arc::new(db.create_tree::<u64, String>("t", 64).unwrap());
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let hs: Vec<_> = (0..4u64)
-            .map(|t| {
-                let (tree, barrier) = (tree.clone(), barrier.clone());
-                std::thread::spawn(move || -> Result<(), String> {
-                    barrier.wait();
-                    for i in 0..200u64 {
-                        let k = t * 200 + i;
-                        loop {
-                            match tree.put(&k, &format!("val_{k}")) {
-                                Ok(()) => break,
-                                Err(crate::api::ApiError::TxnAborted) => continue,
-                                Err(e) => return Err(format!("put {k}: {e}")),
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        for h in hs {
-            if let Err(e) = h.join().unwrap() {
-                fails += 1;
-                first.get_or_insert(e);
+        let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+        for k in 0..2_000u64 {
+            tree.put(&k, &format!("v{k}")).unwrap();
+        }
+        {
+            // The iterator pins, so pages these puts replace stay deferred.
+            let _iter = tree.range_from(&0).unwrap();
+            for k in 0..50u64 {
+                tree.put(&k, &format!("w{k}")).unwrap();
             }
         }
+        let deferred = db.deferred_pages();
+        assert!(
+            !deferred.is_empty(),
+            "a pinned reader must defer replaced pages"
+        );
+        drop(tree);
+        db.close().unwrap();
+        deferred
+    };
+
+    let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
+    let (_, free) = db.allocator_state();
+    let free: std::collections::HashSet<u64> = free.into_iter().collect();
+    let live = db.live_pages();
+    for page in &deferred {
+        assert!(
+            free.contains(page),
+            "deferred page {page} missing from the freelist"
+        );
+        assert!(!live.contains(page), "deferred page {page} is live");
     }
-    eprintln!("PROBE failed writer-runs: {fails} of {}; first: {first:?}", rounds * 4);
 }

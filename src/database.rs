@@ -310,6 +310,15 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         // After a poison the in-memory freelist may list pages the durable
         // roots still use; the next open must rebuild it instead.
         self.check_poisoned()?;
+        // Pages retired while a reader was pinned stay deferred until a later
+        // commit's reclaim pass. Without one before shutdown they would be in
+        // neither the freelist nor a tree, and a valid snapshot means the next
+        // open does not walk the trees to find them. At shutdown no reader is
+        // pinned, so this pass frees them all; on a live database it frees only
+        // what no pinned reader can reach.
+        for page_id in self.epoch_mgr.reclaim(self.epoch_mgr.oldest_active()) {
+            self.node_storage.free_node(page_id)?;
+        }
         let freelist_path = self.base_path.join("freelist.snapshot");
         let freed = self.meta_storage.as_ref().get_freelist();
         let next_pid = self.meta_storage.as_ref().get_next_page_id();
@@ -334,6 +343,16 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             self.meta_storage.get_next_page_id(),
             self.meta_storage.get_freelist(),
         )
+    }
+
+    /// Returns the pages retired but not yet freed; for testing only.
+    #[cfg(test)]
+    pub(crate) fn deferred_pages(&self) -> Vec<u64> {
+        self.epoch_mgr
+            .get_deferred_pages()
+            .into_values()
+            .flatten()
+            .collect()
     }
 
     /// Returns the committed root page of the tree named `name`; for testing only.
