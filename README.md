@@ -88,8 +88,9 @@ Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/byte
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (errors if the key is absent),
 `txn`, `range(start, end)` (half-open), `range_from(start)`, `len`, `is_empty`, `height`.
 
-**`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Commit retries up to 10 times on
-conflict, then returns `ApiError::TxnAborted`.
+**`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
+the tree's state at commit time. Commit retries up to 10 times on conflict, then returns
+`ApiError::TxnAborted`.
 
 **Handles.** Every handle to a tree (each `open_tree` or `create_tree` result) shares one
 committed root, so handles see each other's writes and their commits conflict and retry
