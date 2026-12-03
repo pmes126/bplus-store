@@ -169,7 +169,8 @@ Allocator state is not written on commit; it is restored on open (below).
      CRC-32C) and its page IDs are valid (not reserved, below the high-water mark, unique,
      not metadata pages).
    - Otherwise rebuilt: every page not reachable from a committed root and not a metadata
-     page is free. A tree that cannot be walked fails the open with a corruption error.
+     page is free. A tree that cannot be walked fails the open with a corruption error. A
+     tree with unreadable metadata is skipped: its pages become free and the tree is lost.
    - The snapshot is deleted (and the directory fsynced) before any allocation, so a stale
      snapshot cannot survive a later crash.
 
@@ -242,8 +243,8 @@ storage, LMDB or redb.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
-- The data file grows by about one page per commit: the previous root page is never
-  reused (a known bug, see [ROADMAP.md](ROADMAP.md#known-bugs)).
+- `len()` can undercount while several threads write to the same tree (a known bug, see
+  [ROADMAP.md](ROADMAP.md#known-bugs)); the keys themselves are all there.
 - Heavy contention on one tree can make a commit exhaust its retries
   (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the
