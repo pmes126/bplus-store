@@ -773,6 +773,13 @@ where
         leaf_node: NodeView,
         track: &mut impl TxnTracker,
     ) -> Result<NodeId, TreeError> {
+        // A leaf with no parent is the root: the split replaces it with a new root
+        // above two new leaves, and no ancestor update will retire it.
+        if path.is_empty() {
+            if let Some(old_root) = leaf_node.page_id() {
+                track.reclaim(old_root);
+            }
+        }
         let SplitResult::SplitNodes {
             left_node,
             right_node,
@@ -847,6 +854,11 @@ where
         }
         let new_node_id = self.write_node_view(node, track)?;
         if path.is_empty() {
+            // `node` is the root: its new copy replaces it, and with no parent to
+            // update, nothing else retires the old page.
+            if let Some(old_root) = node.page_id() {
+                track.reclaim(old_root);
+            }
             Ok(new_node_id)
         } else {
             let new_root = self.propagate_node_update(path, new_node_id, track)?;
@@ -866,7 +878,8 @@ where
         track: &mut impl TxnTracker,
     ) -> Result<NodeId, TreeError> {
         // Remember the root so we can return it even if we break early.
-        let root_id = path.first().map(|(id, _)| *id).unwrap_or(updated_child_id);
+        let old_root = path.first().map(|(id, _)| *id);
+        let root_id = old_root.unwrap_or(updated_child_id);
 
         while let Some((parent_id, insert_pos)) = path.pop() {
             let mut parent_node = self.storage.read_node_view(parent_id)?.ok_or_else(|| {
@@ -897,6 +910,11 @@ where
 
             updated_child_id = self.write_node_view(&parent_node, track)?;
         }
+        // Every ancestor was copied, the root last. Each copied node was retired
+        // by its parent's iteration; the root has none, so retire it here.
+        if let Some(old_root) = old_root {
+            track.reclaim(old_root);
+        }
         Ok(updated_child_id)
     }
 
@@ -909,6 +927,7 @@ where
         mut key: Vec<u8>,
         track: &mut impl TxnTracker,
     ) -> Result<NodeId, TreeError> {
+        let old_root = path.first().map(|(id, _)| *id);
         while let Some((parent_id, insert_pos)) = path.pop() {
             let Some(mut node) = self.storage.read_node_view(parent_id)? else {
                 return Err(TreeError::NodeNotFound(format!(
@@ -978,6 +997,12 @@ where
             }
         }
 
+        // The old root split too, so a new root goes above it. Splitting replaced
+        // the old root (even one staged earlier in this transaction), and no
+        // parent update retires it. A root leaf is retired by `handle_leaf_split`.
+        if let Some(old_root) = old_root {
+            track.reclaim(old_root);
+        }
         let mut new_root = NodeView::new_internal(self.key_format);
         new_root.write_leftmost_child(left)?;
         new_root.insert_separator_at(0, &key, right)?;
