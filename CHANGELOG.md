@@ -14,6 +14,8 @@ path to a stable 1.0.0.
   database: every operation on every handle returns `ApiError::Poisoned` until it
   is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
+- `ApiError::TreeDropped`, `ApiError::InUse`.
+- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
@@ -88,18 +90,13 @@ path to a stable 1.0.0.
   *Changed*).
 - Superblock and snapshot version errors no longer say "manifest".
 - **Nested epoch pins.** A `get` or `put` on any tree inside a `RangeIter` loop on
-  the same thread (e.g. a lookup in a related tree) unregistered the iterator, so commits could reclaim pages it was still
-  reading: it returned values written after its snapshot and could stop early.
+  the same thread (e.g. a lookup in a related tree) unregistered the iterator, so
+  commits could reclaim pages it was still reading: it returned values written
+  after its snapshot and could stop early.
   Pins are now re-entrant (per-thread depth; the oldest epoch is kept).
 - `cache_concurrent_read_write` no longer fails when a reader thread is scheduled after
   the writer finishes, and now fails on a missing key or read error instead of
   skipping them.
-
-### Added
-- `ApiError::TreeDropped`, `ApiError::InUse`.
-- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
-- `loom-model` crate modelling the commit publish protocol (branch
-  `CASPtrPlusGeneration`, not yet on `main`).
 
 ## [0.7.2] - 2026-11-01
 ### Fixed

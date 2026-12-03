@@ -286,9 +286,9 @@ two entries always fit and every split yields two non-empty halves.
 Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 
 ```
-1. Load the committed word (Acquire).
-2. Replay staged writes on COW copies.
-3. CAS the committed word (SeqCst).
+1. Pin the epoch, then load the committed word (Acquire).
+2. Replay staged writes on COW copies from that word's root; unpin.
+3. CAS the committed word (SeqCst), expecting the word loaded in step 1.
    ├─ success: fdatasync node pages → write metadata if newest (ordering guard) → fdatasync
    │           → advance epoch → reclaim pages no reader can see
    │           (any failure here: CommitError::NotDurable, see Fail-stop)
@@ -302,6 +302,8 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
   x86-64 and AArch64 have one.
 - `SeqCst` on the CAS is stronger than needed; it is off the hot path and keeps the
   ordering obvious.
+- Optimistic commits suit low contention. Writers to the same tree that collide redo
+  their work; writers to different trees never collide.
 
 ### Metadata ordering
 
@@ -320,8 +322,6 @@ fsync; writers on different trees never share it.
 
 Slots alternate per write rather than by `txn_id` parity: with skips, parity could send two
 writes in a row to one slot, and a torn write would then destroy the last good record.
-- Optimistic commits suit low contention. Writers to the same tree that collide redo
-  their work; writers to different trees never collide.
 
 ### Durability
 
@@ -379,8 +379,8 @@ next commit: no reader pinned
   read before the pin is unprotected: a commit can retire and free its pages in between.
 - A commit advances the epoch, then retires the pages it replaced at the new epoch, so
   they are always tagged later than any reader that could still see them.
-- After each commit, pages retired at or before the oldest pinned epoch (the current epoch
-  when no reader is pinned) are freed and evicted from the cache.
+- After each commit, and once more at close, pages retired at or before the oldest pinned
+  epoch (the current epoch when no reader is pinned) are freed and evicted from the cache.
 
 Registry: `Mutex<HashMap<ThreadId, ReaderEntry>>`, where an entry is the thread's first
 pinned epoch and a pin depth. The epoch load and registration happen under the same lock,

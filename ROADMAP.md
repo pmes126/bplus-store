@@ -16,8 +16,7 @@ A 1.0 blocker.
   The file grows by about one page per commit and the freelist stays nearly
   empty. Space only; the freelist rebuild after an unclean shutdown recovers
   the pages. Fix: reclaim the old root when a commit publishes a new one; test
-  that a steady update workload keeps the file size bounded. Include pages still
-  in the epoch manager's deferred list at clean close, which the snapshot omits.
+  that a steady update workload keeps the file size bounded.
 
 ## Reader-slot redesign
 
@@ -47,14 +46,17 @@ the re-entrancy of the current registry (a per-thread depth).
   open keeps the root recorded at tree creation and `open_tree` fails. A
   freelist rebuild in the same open walks that stale root; it should refuse
   with `DatabaseError::Corruption` instead. The test is a stub
-  (`tests/tree_ops.rs`).
+  (`recovery_picks_latest_valid_metadatapage_when_one_is_corrupt` in
+  `src/tests/tree_ops.rs`).
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
-- **`KeyLimits` is stored but not enforced** (`database/catalog.rs`).
+- **`KeyLimits` is not enforced.** It is written to the manifest's `CreateTree`
+  record but discarded when the catalog replays it (`database/catalog.rs`).
 - **No format migration.** A different `SUPERBLOCK_VERSION` is rejected on open.
 - **Commits on one hot tree can exhaust their retries.** Writers to the same
-  tree that collide retry up to 10 times, then return `ApiError::TxnAborted`
-  (about 2 in 800 puts with four writers on one tree). Backoff between retries
-  would reduce this.
+  tree that collide retry up to 10 times, then return `ApiError::TxnAborted`.
+  With four writers on one tree: about 4 in 800 puts when `fdatasync` is cheap
+  (tmpfs), none in 40,000 on btrfs, where slow fsyncs spread the commits out.
+  Backoff between retries would reduce this.
 - **Module cycles.** `storage`, `bplustree`, and `database` import from each other
   (`NodeId`/`NodeView` live in `bplustree`, `Metadata` in `database`). Move them to
   lower modules, as was done for `tree_spec`.
