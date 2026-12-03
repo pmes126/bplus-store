@@ -526,6 +526,9 @@ where
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<super::iterator::BPlusTreeIter<'_, S>, TreeError> {
+        // Pin before reading the root, so its pages cannot be reclaimed before
+        // the iterator pins. The iterator's own pin nests and keeps this epoch.
+        let _guard = self.inner.epoch_mgr.pin();
         let root_id = self.inner.get_root_id();
         super::iterator::BPlusTreeIter::new(
             &self.inner.storage,
