@@ -1,11 +1,13 @@
 //! Stress tests for concurrent writers.
 //!
-//! These reproduce the invariant violation ("expected internal node while
-//! updating parents") that occurs under multi-threaded put workloads.
+//! A writer that read the root before pinning the epoch could walk pages that
+//! a concurrent commit had already freed and reused. That surfaced as invariant
+//! violations ("expected internal node while updating parents", "expected leaf
+//! node at insertion point") under multi-threaded put workloads.
 
-use crate::api::Db;
+use crate::api::{ApiError, Db};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use tempfile::TempDir;
 
@@ -105,5 +107,57 @@ fn concurrent_put_4_threads() {
         }
 
         eprintln!("concurrent_put_4_threads: round {}/{rounds} ok", round + 1);
+    }
+}
+
+/// Regression: each commit attempt must read the base word and root under the
+/// epoch pin. Before the fix, a writer whose root was read unpinned replayed over
+/// pages that another writer's commit had freed and reused, failing with a tree
+/// invariant violation in about one round in 100 with this setup. A small order
+/// gives deep trees, so a reused page is likely to hold the wrong node type and
+/// the stale walk fails loudly instead of building a tree the CAS then rejects.
+/// The race window is short, so it is hit far more often when fsync is cheap: the
+/// tree lives in the system temp dir (tmpfs on many systems), not `test_tmp`.
+#[test]
+fn concurrent_writers_never_walk_reclaimed_pages() {
+    let (num_threads, per_thread, rounds) = (4u64, 200u64, 600);
+
+    for round in 0..rounds {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).expect("open db");
+        let tree = Arc::new(db.create_tree::<u64, String>("t", 8).expect("create tree"));
+        let barrier = Arc::new(Barrier::new(num_threads as usize));
+
+        let handles: Vec<_> = (0..num_threads)
+            .map(|t| {
+                let (tree, barrier) = (Arc::clone(&tree), Arc::clone(&barrier));
+                thread::spawn(move || {
+                    barrier.wait();
+                    for key in t * per_thread..(t + 1) * per_thread {
+                        let value = format!("val_{key}");
+                        // Writers on one tree collide; a put that exhausts its
+                        // retries is retried, as an application would.
+                        loop {
+                            match tree.put(&key, &value) {
+                                Ok(()) => break,
+                                Err(ApiError::TxnAborted) => continue,
+                                Err(e) => panic!("round {round} thread {t} key {key}: {e}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for key in 0..num_threads * per_thread {
+            assert_eq!(
+                tree.get(&key).unwrap(),
+                Some(format!("val_{key}")),
+                "round {round} key {key}"
+            );
+        }
     }
 }

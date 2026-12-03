@@ -35,6 +35,20 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Fixed
+- **Concurrent writers on one tree could walk freed pages.** `WriteTransaction`
+  read its base word and root when created, and again before each retry, without
+  an epoch pin. A commit landing before the pin could free and reuse that root's
+  pages, and the replay walked them: `put` failed with `tree invariant violated`
+  (about one round in 100 with 4 writers on an order-8 tree), and a stale walk
+  that does not fail builds a garbage tree that the CAS then rejects. Each
+  commit attempt now pins, then loads the base word and takes root and height
+  from it. `Tree::range` had the same window between reading the root and the
+  iterator's pin; it now pins first.
+- **Pages still deferred at close were lost.** Pages retired while a reader was
+  pinned wait for a later commit's reclaim pass. If none ran before close, the
+  freelist snapshot omitted them, and since a valid snapshot is trusted on open,
+  they were never reused. Closing now runs a reclaim pass before writing the
+  snapshot.
 - **Concurrent commits on one tree could lose an acknowledged commit.** The
   CAS orders publication but not the durability phase: a commit delayed after
   its CAS could write slot `txn_id % 2` after a newer commit, already

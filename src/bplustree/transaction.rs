@@ -1,5 +1,6 @@
 //! Write transaction for the B+ tree with optimistic concurrency control.
 
+use crate::bplustree::packed_meta::PackedMeta;
 use crate::bplustree::tree::{
     BaseVersion, CommitError, SharedBPlusTree, StagedMetadata, TransactionTracker, TreeError,
 };
@@ -32,31 +33,26 @@ pub enum TxnStatus {
 pub const MAX_COMMIT_RETRIES: usize = 10;
 
 /// Buffers a set of writes and commits them atomically via optimistic CAS.
+///
+/// The transaction holds no snapshot between creation and commit: each commit
+/// attempt pins the epoch, then loads the base word and walks the root it names.
+/// A root read before the pin is unprotected, and its pages may already have
+/// been freed and reused by the time the attempt walks them.
 pub struct WriteTransaction {
-    /// Committed metadata pointer captured at transaction start.
-    tree_base_version: BaseVersion,
     /// Buffered write operations, sorted by key for efficient replay during commit.
     changes: Vec<WriteOp<Vec<u8>, Vec<u8>>>,
-    /// Node IDs pending reclamation after a successful commit.
-    reclaimed_nodes: Vec<u64>,
-    /// Root node ID captured at transaction start.
-    initial_root_id: u64,
 }
 
 impl WriteTransaction {
-    /// Creates a new transaction rooted at the tree's current committed state.
-    pub fn new<S, P>(tree: SharedBPlusTree<S, P>) -> Self
+    /// Creates an empty transaction on `tree`. Its operations are applied to
+    /// the tree's committed state at commit time.
+    pub fn new<S, P>(_tree: SharedBPlusTree<S, P>) -> Self
     where
         S: NodeStorage + HasEpoch + Send + Sync + 'static,
         P: PageStorage + Send + Sync + 'static,
     {
         Self {
-            tree_base_version: BaseVersion {
-                base_word: tree.base_word(),
-            },
-            initial_root_id: tree.get_root_id(),
             changes: Vec::new(),
-            reclaimed_nodes: Vec::new(),
         }
     }
     /// Buffers an insert of the given key-value pair, maintaining sorted key order.
@@ -83,17 +79,22 @@ impl WriteTransaction {
         let mut staged_nodes: Vec<u64> = Vec::new();
         let mut reclaimed_nodes_local: Vec<u64> = Vec::new();
         for _ in 0..MAX_COMMIT_RETRIES {
-            // Pin the epoch *before* reading root_id so that the pages
-            // reachable from that root cannot be reclaimed while we walk them.
-            // The guard is dropped before try_commit so that the commit's
-            // epoch advance + reclamation pass is not blocked by our pin.
+            // Pin the epoch *before* loading the base word, so that the pages
+            // reachable from its root cannot be reclaimed while we walk them.
+            // Root and height come from that same word, so they always match
+            // the CAS base. The guard is dropped before try_commit so that the
+            // commit's epoch advance + reclamation pass is not blocked by our pin.
             let staged_update;
+            let base_version;
             staged_nodes.clear();
             reclaimed_nodes_local.clear();
 
             {
                 let _guard = tree.epoch_mgr().pin();
-                let mut current_root = self.initial_root_id;
+                let base_word = tree.base_word();
+                let base = PackedMeta::from_raw(base_word);
+                base_version = BaseVersion { base_word };
+                let mut current_root = base.root_node_id();
                 let mut staged: Option<StagedMetadata> = None;
                 let mut tracker = TransactionTracker::new();
 
@@ -130,22 +131,15 @@ impl WriteTransaction {
                     }
                 }
 
-                staged_update = staged;
+                // No ops were applied; commit a no-op to keep the flow consistent.
+                staged_update = staged.unwrap_or_else(|| StagedMetadata {
+                    root_id: base.root_node_id(),
+                    height: base.height(),
+                    size: tree.get_size(),
+                });
             } // _guard dropped here — epoch unpinned before commit
 
-            let staged_update = match staged_update {
-                Some(su) => su,
-                None => {
-                    // No ops were applied; commit a no-op to keep the flow consistent.
-                    StagedMetadata {
-                        root_id: self.initial_root_id,
-                        height: tree.get_height(),
-                        size: tree.get_size(),
-                    }
-                }
-            };
-
-            let res = tree.try_commit(&self.tree_base_version, staged_update);
+            let res = tree.try_commit(&base_version, staged_update);
             match res {
                 Ok(()) | Err(CommitError::RebaseRequired) => {}
                 // Not a lost race: the root may already be published (NotDurable),
@@ -165,31 +159,19 @@ impl WriteTransaction {
                     tree.epoch_mgr().add_reclaim_candidate(epoch, id);
                 }
                 tree.reclaim_deferred()?;
-                self.reclaimed_nodes.clear();
                 self.changes.clear();
                 return Ok(TxnStatus::Committed);
             } else {
-                // CAS conflict: discard speculative nodes, refresh base and root, then retry.
+                // CAS conflict: discard speculative nodes, then retry on the new base.
                 // These pages were never published so no reader can reference them since global
                 // epoch starts at 1;
                 // epoch 0 ensures they are freed on the next reclamation pass.
                 for id in staged_nodes.drain(..) {
                     tree.epoch_mgr().add_reclaim_candidate(0, id);
                 }
-                self.reclaimed_nodes.clear();
-                self.tree_base_version = BaseVersion {
-                    base_word: tree.base_word(),
-                };
-                self.initial_root_id = tree.get_root_id();
             }
         }
         Ok(TxnStatus::Aborted)
-    }
-
-    #[cfg(test)]
-    /// Returns the list of reclaimed node IDs; for testing only.
-    pub fn get_reclaimed_nodes(&self) -> Vec<u64> {
-        self.reclaimed_nodes.clone()
     }
 }
 

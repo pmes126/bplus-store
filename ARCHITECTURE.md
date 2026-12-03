@@ -249,7 +249,10 @@ can reach uncommitted pages.
 
 Each public operation pins the epoch once at its entry point; the `*_inner` helpers rely on
 the caller's guard. For writes, `WriteTransaction::commit` pins around the whole replay of
-staged operations and unpins before `try_commit`. Per insert:
+staged operations and unpins before `try_commit`. Each attempt loads the base word after
+pinning and takes the root and height from it; a transaction holds no snapshot between
+`txn()` and `commit`, so its operations apply to the state committed at commit time.
+Per insert:
 
 1. Reject entries over `MAX_ENTRY_PAYLOAD` (2038 bytes; see below).
 2. Walk from the root to the leaf, recording `(page, child index)` per level.
@@ -372,7 +375,8 @@ next commit: no reader pinned
         reclaim ≤ current epoch       → A, B freed
 ```
 
-- A reader pins the global epoch before walking the tree and unpins when done.
+- A reader pins the global epoch **before reading the root** and unpins when done. A root
+  read before the pin is unprotected: a commit can retire and free its pages in between.
 - A commit advances the epoch, then retires the pages it replaced at the new epoch, so
   they are always tagged later than any reader that could still see them.
 - After each commit, pages retired at or before the oldest pinned epoch (the current epoch
@@ -476,9 +480,12 @@ in SQLite, LMDB, and RocksDB.
 ### Closing
 
 `Db` and every `Tree` hold an `Arc<Database>`. Shutdown is `Database`'s `Drop`, which runs
-when the last handle is dropped: it writes the freelist snapshot, then the lock file is
-released as its field drops. No handle exists at that point, so no write can follow the
-snapshot; this needs no gate.
+when the last handle is dropped: it frees the pages still deferred by the epoch manager,
+writes the freelist snapshot, then the lock file is released as its field drops. No handle
+exists at that point, so no write can follow the snapshot and no reader is pinned; this
+needs no gate. Freeing the deferred pages matters: pages retired while a reader was pinned
+wait for a later commit's reclaim pass, and with a valid snapshot the next open does not
+walk the trees to find them.
 
 `Db::close(self)` uses `Arc::try_unwrap`: as the last handle it writes the snapshot itself,
 returning any error (`Drop` can only log one), and skips the write in `Drop`; otherwise it
@@ -528,6 +535,7 @@ build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and
 | Reader's pages freed under it | `pin()` read the epoch, then registered; a reclaim could run in between | load and register under one lock |
 | Nested pin unregisters the outer reader (reproduced: a same-thread `put` inside a 3,000-key scan returned a post-snapshot value; the scan stopped after 72 keys) | one registry entry per thread; the inner pin overwrote it and the inner guard removed it | internal `*_inner` methods stopped pinning; then the registry became re-entrant (per-thread depth, oldest epoch kept) |
 | `WriteTransaction::commit` read freed pages | the replay walked the tree without a guard | pin for the replay, unpin before `try_commit` |
+| Writers walked freed pages: `tree invariant violated` (about one round in 100, 4 writers × 200 puts on an order-8 tree) | the root was read before the replay's pin, at `txn()` and before each retry; a commit in between freed and reused its pages. `range` had the same window | load base word and root under the pin, per attempt; `range` pins before reading the root |
 | Acknowledged commit lost after a crash (up to ~10% of metadata writes stale with 8 writers on one tree, btrfs) | the durability phase after the CAS was unordered; a delayed commit overwrote a newer one's slot | per-tree guard: write only if newest, alternate slots per write |
 | Failed fsync: published pages freed, error hidden as `TxnAborted` | `WriteTransaction` treated every commit error as a lost CAS race: it queued the published root's pages for reuse and retried on top of it | retry only on `RebaseRequired`; fail-stop on `NotDurable` |
 | Lost keys under concurrent writers (1–5 per 500-key round) | ABA: `AtomicPtr<Metadata>` CAS matched a reused heap address | CAS on a packed `AtomicU128` with a monotonic `txn_id` |
