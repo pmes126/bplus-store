@@ -693,7 +693,6 @@ where
                 Ok(page) => {
                     meta.root_id = page.root_node_id;
                     meta.height = page.height;
-                    meta.size = page.size;
                 }
                 Err(e) => {
                     eprintln!(

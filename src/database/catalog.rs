@@ -24,8 +24,6 @@ pub struct TreeMeta {
     pub root_id: u64,
     /// Current height of the B+ tree.
     pub height: u64,
-    /// Approximate number of entries (copied from the metadata page).
-    pub size: u64,
     /// Order of the B+ tree (copied from the metadata page).
     pub order: u64,
     /// Last manifest sequence number that modified this record.
@@ -87,7 +85,7 @@ impl Catalog {
                 root_id,
                 order,
                 height,
-                size,
+                size: _,
             } => {
                 self.by_name.insert(name.clone(), *id);
                 self.metas.insert(
@@ -102,7 +100,6 @@ impl Catalog {
                         meta_b: *meta_b,
                         root_id: *root_id,
                         height: *height,
-                        size: *size,
                         order: *order,
                         last_seq: *seq,
                     },

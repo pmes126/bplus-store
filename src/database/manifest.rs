@@ -40,7 +40,7 @@ pub enum ManifestRec {
         root_id: u64,
         /// Initial tree height.
         height: u64,
-        /// Initial entry count.
+        /// Reserved: always 0 (the entry count is not stored).
         size: u64,
     },
     /// An existing tree was renamed.

@@ -15,7 +15,7 @@ path to a stable 1.0.0.
   is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
 - `ApiError::TreeDropped`, `ApiError::InUse`.
-- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
+- `ROADMAP.md`: limitations and the path to 1.0.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
