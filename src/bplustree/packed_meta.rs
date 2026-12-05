@@ -17,7 +17,8 @@
 //! ```
 //!
 //! The constant fields (`id`, `order`), the durability-only `checksum`, and the
-//! approximate `size` live outside the word — see `docs/design/inline-metadata-cas.md`.
+//! reserved `size` (always 0; the entry count is not stored, see ARCHITECTURE.md,
+//! *Entry count*) live outside the word.
 
 use super::node::NodeId;
 

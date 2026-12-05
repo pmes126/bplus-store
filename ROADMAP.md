@@ -6,17 +6,6 @@ Current release: **0.7.2** (pre-1.0). Fixed items are recorded in
 1.0 is a semver commitment: a frozen public API and an on-disk format that 1.x
 releases will not break.
 
-## Known bugs
-
-A 1.0 blocker.
-
-- [ ] **`len()` undercounts under concurrent writers on one tree.** A commit
-  computes its entry count from the last count written with metadata, not from
-  the version it builds on; that count is published only after the commit's
-  first `fdatasync`, later than its root. Two writers can both publish `n + 1`
-  (4 writers × 300 puts: `len()` 1,189–1,198 of 1,200, every key present). Fix:
-  derive the count from the base version, e.g. carry it with the publish word.
-
 ## Reader-slot redesign
 
 Replaces the `active_readers` mutex, which every read takes twice. Must keep
@@ -41,14 +30,22 @@ the re-entrancy of the current registry (a per-thread depth).
 - **Merge declines for oversized variable-length entries.** Two underfull nodes
   whose combined bytes exceed a page are left underfull (`handle_underflow`).
   Correct, but adds space amplification under delete-heavy workloads.
-- **No corrupt-metadata recovery.** If either A/B slot of a tree fails its CRC,
-  open keeps the root recorded at tree creation and `open_tree` fails;
-  `drop_tree` refuses with `DatabaseError::Corruption`, so such a tree cannot
-  be dropped either. A freelist rebuild (after a crash) does not walk the
-  tree, so its node pages become free and the tree is lost. One torn metadata
-  write during a power loss is enough to trigger this. The test is a stub
-  (`recovery_picks_latest_valid_metadatapage_when_one_is_corrupt` in
-  `src/tests/tree_ops.rs`).
+- **Corrupt metadata is not recovered, by design.** If either A/B slot of a
+  tree fails its CRC, `open_tree` fails and `drop_tree` refuses with
+  `DatabaseError::Corruption`; other trees are unaffected. A freelist rebuild
+  (after a crash) does not walk the tree, so its node pages become free and the
+  tree is lost. One torn metadata write during a power loss is enough. Falling
+  back to the other slot was considered and rejected: it is safe for a torn
+  write, but node pages carry no tree id or `txn_id`, so open cannot tell a
+  torn write from a slot that went bad after its record was durable, whose
+  other slot may point at pages since reused, by this or another tree.
+- **`len()` is O(n).** It walks the tree, since a stored count cannot be
+  published atomically with the root. An exact O(1) count needs no format
+  change: before its CAS, each commit records `new word → (base word, delta)`
+  in a per-tree map (withdrawn if the CAS fails), and the metadata write sums
+  the deltas back to the last written version and stores the count in the
+  reserved `size` field. Two empty transactions on one base build the same
+  word, so entries must count their registrations.
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
 - **`KeyLimits` is not enforced.** It is written to the manifest's `CreateTree`
   record but discarded when the catalog replays it (`database/catalog.rs`).
@@ -79,10 +76,6 @@ the re-entrancy of the current registry (a per-thread depth).
 - [ ] **Per-page checksums**, verified by `PagedNodeStorage` on read. Node pages
   are currently unchecked; only the superblock, metadata, manifest records, and
   freelist snapshot carry CRCs.
-- [ ] **Metadata fallback.** Use the other A/B slot when the active one fails its
-  CRC. Must run before the freelist rebuild, which otherwise frees the tree's
-  pages, and must tell a torn in-flight write (the other slot's pages are still
-  unreclaimed) from a durable record that went bad later (they may be reused).
 - [ ] **Failpoints inside the commit path**, between the node-page flush, the
   metadata write, and the final flush. The only existing failpoint
   (`tree::commit::try_commit_failure`) fires before anything is written.

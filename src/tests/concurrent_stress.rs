@@ -161,3 +161,65 @@ fn concurrent_writers_never_walk_reclaimed_pages() {
         }
     }
 }
+
+/// `len()` must be exact under concurrent writers on one tree, and after a
+/// reopen. It used to be a stored count that racing commits could corrupt:
+/// each took its base count from the last metadata write, which can lag
+/// behind the root it built on. It now counts the leaves of one version.
+#[test]
+fn concurrent_writers_keep_len_exact() {
+    let (num_threads, per_thread, rounds) = (4u64, 150u64, 20);
+
+    for round in 0..rounds {
+        let dir = TempDir::new().unwrap();
+        {
+            let db = Db::open(dir.path()).expect("open db");
+            let tree = Arc::new(db.create_tree::<u64, String>("t", 8).expect("create tree"));
+            let barrier = Arc::new(Barrier::new(num_threads as usize));
+
+            let handles: Vec<_> = (0..num_threads)
+                .map(|t| {
+                    let (tree, barrier) = (Arc::clone(&tree), Arc::clone(&barrier));
+                    thread::spawn(move || {
+                        barrier.wait();
+                        let keys = t * per_thread..(t + 1) * per_thread;
+                        // Inserts (+1), overwrites (0), then deletes of every
+                        // third key (-1), all racing the other threads.
+                        for key in keys.clone() {
+                            retry(|| tree.put(&key, &format!("v{key}")));
+                        }
+                        for key in keys.clone().step_by(2) {
+                            retry(|| tree.put(&key, &format!("w{key}")));
+                        }
+                        for key in keys.step_by(3) {
+                            retry(|| tree.delete(&key));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let expected = (0..num_threads * per_thread)
+                .filter(|k| (k % per_thread) % 3 != 0)
+                .count() as u64;
+            assert_eq!(tree.len().unwrap(), expected, "round {round}");
+        }
+        let db = Db::open(dir.path()).expect("reopen db");
+        let tree = db.open_tree::<u64, String>("t").expect("open tree");
+        let expected = tree.range_from(&0).unwrap().count() as u64;
+        assert_eq!(tree.len().unwrap(), expected, "round {round} after reopen");
+    }
+}
+
+/// Retries `op` while it aborts on contention, as an application would.
+fn retry(mut op: impl FnMut() -> Result<(), ApiError>) {
+    loop {
+        match op() {
+            Ok(()) => return,
+            Err(ApiError::TxnAborted) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}

@@ -87,7 +87,8 @@ Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/byte
 `close`.
 
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (errors if the key is absent),
-`txn`, `range(start, end)` (half-open), `range_from(start)`, `len`, `is_empty`, `height`.
+`txn`, `range(start, end)` (half-open), `range_from(start)`, `len` (counts the leaves,
+O(n)), `is_empty`, `height`.
 
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
 the tree's state at commit time. Commit retries up to 10 times on conflict, then returns
@@ -140,8 +141,8 @@ A commit (1) publishes the new root by CAS, visible to in-process readers at onc
 unless a newer commit on the tree already wrote its own; (4) `fdatasync`s again. A crash before step 4 completes leaves either the
 previous commit or, if the metadata reached disk intact, the new one. A failed `fdatasync`
 is not retried; the database fails stop (see *API*). If the metadata write
-is torn, that slot fails its CRC and the tree cannot be opened until fallback to the other
-slot is implemented ([ROADMAP.md](ROADMAP.md#known-limitations)).
+is torn, that slot fails its CRC and the tree cannot be opened (by design, see
+[ROADMAP.md](ROADMAP.md#known-limitations)); other trees are unaffected.
 
 Allocator state is not written on commit; it is restored on open (below).
 
@@ -161,7 +162,7 @@ Allocator state is not written on commit; it is restored on open (below).
 
 1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C).
 2. Replays the manifest into the catalog.
-3. Reads each tree's root, height, and size from its newer A/B metadata slot.
+3. Reads each tree's root and height from its newer A/B metadata slot.
 4. Restores the page allocator:
    - High-water mark ≥ the data file length in pages. Node pages are flushed before
      metadata, so every committed page lies inside the file.
@@ -243,8 +244,8 @@ storage, LMDB or redb.
 - Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
-- `len()` can undercount while several threads write to the same tree (a known bug, see
-  [ROADMAP.md](ROADMAP.md#known-bugs)); the keys themselves are all there.
+- `len()` is not stored: it walks the tree, reading every node once. Avoid calling it in
+  a hot loop on a large tree; `is_empty()` is cheap.
 - Heavy contention on one tree can make a commit exhaust its retries
   (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the
@@ -256,7 +257,7 @@ storage, LMDB or redb.
 
 ## Roadmap
 
-Known bugs, the 1.0 checklist, and later phases are in [ROADMAP.md](ROADMAP.md). Feature
+Known limitations, the 1.0 checklist, and later phases are in [ROADMAP.md](ROADMAP.md). Feature
 ideas not yet scheduled:
 
 - Prefix-compressed keys with restart points.

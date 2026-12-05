@@ -41,14 +41,12 @@ fn commit_persists_and_survives_reopen() {
     let staged = StagedMetadata {
         root_id: 42,
         height: 3,
-        size: 10,
     };
     tree.try_commit(&base, staged).expect("commit ok");
 
     let m = tree.get_metadata();
     assert_eq!(m.root_node_id, 42);
     assert_eq!(m.height, 3);
-    assert_eq!(m.size, 10);
     assert_eq!(m.txn_id, 2);
 
     drop(tree);
@@ -77,16 +75,8 @@ fn commit_and_load_tree() -> Result<()> {
     }
 
     let height = tree.get_height();
-    let size = tree.get_size();
 
-    tree.try_commit(
-        &base,
-        StagedMetadata {
-            root_id,
-            height,
-            size,
-        },
-    )?;
+    tree.try_commit(&base, StagedMetadata { root_id, height })?;
 
     for i in 0..iterations {
         let res = tree.search(k(i))?;
@@ -127,7 +117,6 @@ fn write_and_read_value() -> Result<(), anyhow::Error> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
     let res = tree.search(k(1))?;
@@ -210,7 +199,6 @@ fn write_and_read_string_as_key() -> Result<(), anyhow::Error> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
     let res = tree.search(key.as_bytes())?;
@@ -293,13 +281,11 @@ fn write_and_delete_values() -> Result<(), anyhow::Error> {
         root_id = res.unwrap().new_root_id;
     }
 
-    let mut size = tree.get_size();
     for i in 0..order * multiplier {
         let res = tree.delete_with_root(&k(i), root_id);
         assert!(res.is_ok(), "Delete should succeed");
         let r = res.unwrap();
         root_id = r.new_root_id;
-        size = r.new_size;
         assert!(
             tree.search_with_root(&k(i), root_id)?.is_none(),
             "Key {} should be gone after deletion",
@@ -315,7 +301,6 @@ fn write_and_delete_values() -> Result<(), anyhow::Error> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size,
         },
     )?;
 
@@ -373,7 +358,6 @@ fn test_height_increase_decrease() -> Result<(), anyhow::Error> {
             StagedMetadata {
                 root_id,
                 height: res.new_height,
-                size: res.new_size,
             },
         )?;
     }
@@ -396,7 +380,6 @@ fn test_height_increase_decrease() -> Result<(), anyhow::Error> {
             StagedMetadata {
                 root_id,
                 height: res.new_height,
-                size: res.new_size,
             },
         )?;
     }
@@ -418,7 +401,6 @@ fn test_height_increase_decrease() -> Result<(), anyhow::Error> {
             StagedMetadata {
                 root_id,
                 height: res.new_height,
-                size: res.new_size,
             },
         )?;
     }
@@ -432,7 +414,6 @@ fn test_height_increase_decrease() -> Result<(), anyhow::Error> {
             StagedMetadata {
                 root_id,
                 height: res.new_height,
-                size: res.new_size,
             },
         )?;
     }
@@ -465,7 +446,6 @@ fn insert_duplicate_keys_should_overwrite_value() {
         StagedMetadata {
             root_id,
             height: res.new_height,
-            size: res.new_size,
         },
     )
     .unwrap();
@@ -500,7 +480,6 @@ fn range_search_test() {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: n,
         },
     )
     .unwrap();
@@ -560,7 +539,6 @@ fn commits_toggle_metadata_slots_and_increment_txn() {
             let staged = StagedMetadata {
                 root_id: 100 + i,
                 height: 3,
-                size: i,
             };
             match tree.try_commit(&base, staged) {
                 Ok(()) => break,
@@ -604,7 +582,6 @@ fn concurrent_writers_retry_until_success() {
                     let staged = StagedMetadata {
                         root_id: 1000 + (tid * 1000 + i),
                         height: 3,
-                        size: (tid * 1000 + i),
                     };
                     loop {
                         let base = BaseVersion {
@@ -657,7 +634,6 @@ fn contains_key_hit_and_miss() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -693,7 +669,6 @@ fn contains_key_after_delete() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -711,7 +686,6 @@ fn contains_key_after_delete() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -755,7 +729,6 @@ fn cache_returns_fresh_data_after_reclaim_and_reuse() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -781,7 +754,6 @@ fn cache_returns_fresh_data_after_reclaim_and_reuse() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -803,7 +775,6 @@ fn cache_returns_fresh_data_after_reclaim_and_reuse() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -850,7 +821,6 @@ fn cache_concurrent_read_write() -> Result<()> {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )?;
 
@@ -910,7 +880,6 @@ fn cache_concurrent_read_write() -> Result<()> {
             StagedMetadata {
                 root_id,
                 height: tree.get_height(),
-                size: tree.get_size(),
             },
         )?;
     }

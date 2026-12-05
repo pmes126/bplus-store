@@ -145,7 +145,7 @@ fn main() -> anyhow::Result<()> {
     println!("total stored:  {total_written}");
     println!("reader hits:   {total_hits}");
     println!("reader misses: {total_misses}");
-    println!("tree size:     {}", tree.len());
+    println!("tree size:     {}", tree.len()?);
 
     // Final verification: every URL that was successfully fetched should
     // be readable and non-empty.

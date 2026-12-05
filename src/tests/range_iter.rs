@@ -48,7 +48,6 @@ fn populate_and_commit(
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: n,
         },
     )
     .expect("commit");
@@ -276,7 +275,6 @@ fn range_string_keys() {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: 50,
         },
     )
     .expect("commit");
@@ -319,7 +317,6 @@ fn range_yields_correct_order_after_inserts_and_deletes() {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: 50,
         },
     )
     .expect("commit");
@@ -369,7 +366,6 @@ fn range_iter_respects_snapshot_isolation() {
         StagedMetadata {
             root_id,
             height: tree.get_height(),
-            size: 60,
         },
     )
     .expect("commit");

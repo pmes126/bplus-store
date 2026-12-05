@@ -111,10 +111,13 @@ append) is skipped; a CRC mismatch on a complete record is corruption.
 root_node_id | tree_id | txn_id | height | order | size | crc32c
 ```
 
+`size` is reserved: written as 0 and ignored on read (see *Entry count*).
+
 Each metadata write goes to the other slot from the tree's previous write, leaving the
 last record intact; open uses the slot with the higher `txn_id` and resumes alternation
-from it. Both slots must currently pass their CRC: if one fails, the tree cannot
-be opened (fallback is on the roadmap).
+from it. Both slots must pass their CRC: if one fails, the tree cannot be opened. This
+is by design: open cannot tell a write torn by a crash from a slot that went bad later,
+whose other slot may be stale (see ROADMAP, *Known limitations*).
 
 ### Freelist snapshot (format v2)
 
@@ -135,9 +138,9 @@ rebuild.
 ## Catalog
 
 The catalog maps tree names to `TreeId` and each `TreeId` to its `TreeMeta` (metadata slot
-pages, key encoding and format, order, and a cached root/height/size). It exists only in
+pages, key encoding and format, order, and a cached root and height). It exists only in
 memory and is rebuilt on open by replaying the manifest, then reconciled with each tree's
-metadata slots, which are authoritative for root, height, and size.
+metadata slots, which are authoritative for root and height.
 
 ### Open trees
 
@@ -320,14 +323,27 @@ would replace the newer record with an older one, losing an acknowledged commit 
 crash followed.
 
 A per-tree mutex holds `(txn_id, slot)` of the last metadata write. A commit writes its
-record only if its `txn_id` is higher, into the other slot, and publishes `len()` with it;
-otherwise it skips: the newer record covers it, since that commit was built on it. The
+record only if its `txn_id` is higher, into the other slot; otherwise it skips: the newer
+record covers it, since that commit was built on it. The
 final `fdatasync` makes the newer record durable either way, because it reached the page
 cache before that flush started. The mutex is held for the one-page write, never across an
 fsync; writers on different trees never share it.
 
 Slots alternate per write rather than by `txn_id` parity: with skips, parity could send two
 writes in a row to one slot, and a torn write would then destroy the last good record.
+
+### Entry count
+
+The entry count is not stored. A stored count would have to be published atomically with
+the root, and the publish word has no room for it; kept beside the word, it lagged behind
+the root, and racing commits on one tree lost each other's updates. `len()` instead pins
+an epoch, reads the root, and walks the tree, summing each leaf's `key_count` header: one
+page read per node, no entry decoded, exact for that one version. `is_empty()` stops at
+the first non-empty leaf.
+
+An O(1) count is possible without changing the format: each commit records
+`new word → (base word, delta)` before its CAS, and the metadata write sums deltas back to
+the last written version. It is not implemented (ROADMAP).
 
 ### Durability
 
