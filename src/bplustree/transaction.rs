@@ -113,7 +113,6 @@ impl WriteTransaction {
                             staged = Some(StagedMetadata {
                                 root_id: wr.new_root_id,
                                 height: wr.new_height,
-                                size: wr.new_size,
                             });
                         }
                         WriteOp::Delete(k) => {
@@ -125,7 +124,6 @@ impl WriteTransaction {
                             staged = Some(StagedMetadata {
                                 root_id: wr.new_root_id,
                                 height: wr.new_height,
-                                size: wr.new_size,
                             });
                         }
                     }
@@ -135,7 +133,6 @@ impl WriteTransaction {
                 staged_update = staged.unwrap_or_else(|| StagedMetadata {
                     root_id: base.root_node_id(),
                     height: base.height(),
-                    size: tree.get_size(),
                 });
             } // _guard dropped here — epoch unpinned before commit
 
@@ -207,7 +204,6 @@ mod tests {
             StagedMetadata {
                 root_id: 100,
                 height: 3,
-                size: 6,
             },
         );
         assert!(matches!(err, Err(CommitError::RebaseRequired)));
@@ -234,7 +230,6 @@ mod tests {
                 StagedMetadata {
                     root_id: 2,
                     height: 2,
-                    size: 2,
                 },
             )
             .unwrap_err();
@@ -263,7 +258,6 @@ mod tests {
                 StagedMetadata {
                     root_id: 7,
                     height: 4,
-                    size: 11,
                 },
             )
             .unwrap_err();
@@ -292,7 +286,6 @@ mod tests {
                 StagedMetadata {
                     root_id: 555,
                     height: 3,
-                    size: 9,
                 },
             )
             .unwrap();
@@ -313,7 +306,6 @@ mod tests {
                 StagedMetadata {
                     root_id: 777,
                     height: 9,
-                    size: 123,
                 },
             )
             .unwrap();
@@ -321,6 +313,5 @@ mod tests {
         let m = h.tree.metadata();
         assert_eq!(m.root_node_id, 777);
         assert_eq!(m.height, 9);
-        assert_eq!(m.size, 123);
     }
 }

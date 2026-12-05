@@ -324,14 +324,21 @@ where
         })
     }
 
-    /// Returns the number of entries currently in the tree.
-    pub fn len(&self) -> u64 {
-        self.inner.get_size()
+    /// Returns the number of entries in the tree's latest committed version.
+    ///
+    /// The count is not stored: this walks the tree and sums the key counts of
+    /// its leaves, reading every node once (O(n), no entry is decoded). The
+    /// result is exact for one version, the one a scan started now would see.
+    pub fn len(&self) -> Result<u64, ApiError> {
+        self.check_open()?;
+        Ok(self.inner.count_entries()?)
     }
 
-    /// Returns true if the tree is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// Returns `true` if the tree's latest committed version has no entries.
+    /// Reads about one node per level, not the whole tree.
+    pub fn is_empty(&self) -> Result<bool, ApiError> {
+        self.check_open()?;
+        Ok(self.inner.is_empty()?)
     }
 
     /// Returns the current height of the tree (1 = single leaf).

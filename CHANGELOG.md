@@ -15,7 +15,7 @@ path to a stable 1.0.0.
   is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
 - `ApiError::TreeDropped`, `ApiError::InUse`.
-- `ROADMAP.md`: known bugs, limitations, and the path to 1.0.
+- `ROADMAP.md`: limitations and the path to 1.0.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
@@ -32,11 +32,20 @@ path to a stable 1.0.0.
   - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
 - Checksum offsets are derived with `offset_of!` and pinned by compile-time
   assertions.
+- **`Tree::len()` and `Tree::is_empty()` return `Result` (breaking API)**, and
+  `len()` is now O(n): it counts the entries of the latest committed version by
+  walking the tree, instead of reading a stored count. The metadata `size`
+  field is reserved and written as 0.
 - `TreeId`, `KeyEncodingId`, and `KeyLimits` moved to an internal `tree_spec`
   module so lower layers no longer import from `api`. Public paths are
   unchanged.
 
 ### Fixed
+- **`len()` drifted under concurrent writers on one tree**, and kept the
+  wrong count across reopens. A commit took its base count from the last
+  metadata write, which can lag behind the root it builds on, so racing commits
+  lost each other's updates (4 writers: 1,189–1,198 of 1,200). The count is no
+  longer stored (see *Changed*).
 - **The previous root page leaked on every commit.** Replaced pages were
   retired by their parent's update, so the root, which has none, never was:
   not when rewritten, split, or copied by an ancestor update, at any height.

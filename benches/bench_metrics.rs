@@ -216,7 +216,7 @@ fn measure_point_get() {
     println!();
     println!("=== point get (5k sequential lookups) ===");
     println!("  tree height:      {}", tree.height());
-    println!("  entries:          {}", tree.len());
+    println!("  entries:          {}", tree.len().unwrap());
     println!(
         "  throughput:       {:.0} ops/sec",
         N as f64 / elapsed.as_secs_f64()
@@ -340,7 +340,7 @@ fn measure_delete() {
     println!("=== delete (unbatched, 5k keys) ===");
     println!("  height before:    {height_before}");
     println!("  height after:     {}", tree.height());
-    println!("  entries after:    {}", tree.len());
+    println!("  entries after:    {}", tree.len().unwrap());
     println!("  disk before:      {:.1} KB", disk_before as f64 / 1024.0);
     println!("  disk after:       {:.1} KB", disk_after as f64 / 1024.0);
     println!(
@@ -390,7 +390,7 @@ fn measure_concurrent_insert() {
     println!();
     println!("=== concurrent insert ({num_threads} threads, {N} total) ===");
     println!("  tree height:      {}", tree.height());
-    println!("  entries:          {}", tree.len());
+    println!("  entries:          {}", tree.len().unwrap());
     println!(
         "  throughput:       {:.0} ops/sec",
         N as f64 / elapsed.as_secs_f64()

@@ -16,6 +16,6 @@ fn main() -> anyhow::Result<()> {
     assert_eq!(tree.get(&1u64)?.as_deref(), Some("first"));
     assert_eq!(tree.get(&2u64)?.as_deref(), Some("second"));
 
-    println!("size = {}", tree.len());
+    println!("size = {}", tree.len()?);
     Ok(())
 }

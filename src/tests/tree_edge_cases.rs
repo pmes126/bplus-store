@@ -67,7 +67,6 @@ fn insert_duplicate_key_overwrites_value() {
         StagedMetadata {
             root_id: r2.new_root_id,
             height: r2.new_height,
-            size: r2.new_size,
         },
     )
     .unwrap();
@@ -85,18 +84,23 @@ fn overwrite_does_not_change_count() {
     let tree = make_tree(&dir, 16).expect("create tree");
 
     let r1 = tree.insert(k(1), b"first").unwrap();
-    let _size_after_first = r1.new_size;
-
     let r2 = tree
         .insert_with_root(k(1), b"second", r1.new_root_id)
         .unwrap();
-    // Size should still increment by 1 since the tree tracks staged size naively.
-    // This test documents the current behavior.
-    let _ = r2.new_size;
-    // The key count is tracked at the metadata level, not deduplicated here.
-    // What matters is the value was replaced.
-    let val = tree.search_with_root(&k(1), r2.new_root_id).unwrap();
-    assert_eq!(val, Some(b"second".to_vec()));
+    let base = BaseVersion {
+        base_word: tree.base_word(),
+    };
+    tree.try_commit(
+        &base,
+        StagedMetadata {
+            root_id: r2.new_root_id,
+            height: r2.new_height,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(tree.search(k(1)).unwrap(), Some(b"second".to_vec()));
+    assert_eq!(tree.count_entries().unwrap(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +143,6 @@ fn insert_and_search_min_max_u64_keys() {
         StagedMetadata {
             root_id: r2.new_root_id,
             height: r2.new_height,
-            size: r2.new_size,
         },
     )
     .unwrap();
@@ -167,7 +170,6 @@ fn range_scan_includes_min_key_excludes_max_key() {
         StagedMetadata {
             root_id: root,
             height: tree.get_height(),
-            size: 10,
         },
     )
     .unwrap();
@@ -208,7 +210,6 @@ fn keys_remain_sorted_after_many_splits() {
         StagedMetadata {
             root_id: root,
             height: tree.get_height(),
-            size: 100,
         },
     )
     .unwrap();
@@ -255,7 +256,6 @@ fn keys_remain_sorted_after_inserts_and_deletes() {
         StagedMetadata {
             root_id: root,
             height: tree.get_height(),
-            size: tree.get_size(),
         },
     )
     .unwrap();
@@ -300,7 +300,6 @@ fn single_key_insert_search_delete() {
         StagedMetadata {
             root_id: r.new_root_id,
             height: r.new_height,
-            size: r.new_size,
         },
     )
     .unwrap();
@@ -316,7 +315,6 @@ fn single_key_insert_search_delete() {
         StagedMetadata {
             root_id: d.new_root_id,
             height: d.new_height,
-            size: d.new_size,
         },
     )
     .unwrap();
@@ -364,7 +362,6 @@ fn entry_at_max_payload_is_accepted() {
         StagedMetadata {
             root_id: wr.new_root_id,
             height: wr.new_height,
-            size: wr.new_size,
         },
     )
     .unwrap();
@@ -406,7 +403,6 @@ fn large_values_trigger_physical_split_before_max_keys() {
         StagedMetadata {
             root_id: root,
             height: tree.get_height(),
-            size: num_entries,
         },
     )
     .unwrap();

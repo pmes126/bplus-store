@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     txn.commit()?;
-    println!("stored {} entries", tree.len());
+    println!("stored {} entries", tree.len()?);
     Ok(())
 }
 

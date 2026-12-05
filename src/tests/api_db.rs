@@ -167,11 +167,11 @@ fn len_and_is_empty() {
     let db = Db::open(dir.path()).unwrap();
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
 
-    assert!(tree.is_empty());
-    assert_eq!(tree.len(), 0);
+    assert!(tree.is_empty().unwrap());
+    assert_eq!(tree.len().unwrap(), 0);
 
     tree.put(&1, &"a".to_string()).unwrap();
-    assert!(!tree.is_empty());
+    assert!(!tree.is_empty().unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -702,7 +702,10 @@ fn recreate_after_drop() {
     db.drop_tree("ephemeral").unwrap();
 
     let tree2 = db.create_tree::<u64, String>("ephemeral", 64).unwrap();
-    assert!(tree2.is_empty(), "recreated tree should start empty");
+    assert!(
+        tree2.is_empty().unwrap(),
+        "recreated tree should start empty"
+    );
 }
 
 #[test]
@@ -1203,7 +1206,7 @@ fn trees_keep_the_database_open_after_the_db_handle_is_dropped() {
         "the last handle closes the database"
     );
     let db = Db::open(dir.path()).unwrap();
-    assert_eq!(db.open_tree::<u64, String>("t").unwrap().len(), 3);
+    assert_eq!(db.open_tree::<u64, String>("t").unwrap().len().unwrap(), 3);
 }
 
 #[test]
@@ -1430,7 +1433,7 @@ fn two_handles_to_one_tree_see_and_keep_each_others_writes() {
             Some("from-b"),
             "a sees b's write"
         );
-        assert_eq!(a.len(), 2);
+        assert_eq!(a.len().unwrap(), 2);
         drop((a, b));
         db.close().unwrap();
     }
@@ -2035,7 +2038,7 @@ fn clean_close_accounts_for_every_page() {
         for k in &keys {
             t.delete(k).unwrap();
         }
-        assert!(t.is_empty());
+        assert!(t.is_empty().unwrap());
         assert_eq!(t.height(), 1);
     }
     assert_every_page_accounted(path, "root collapse");
@@ -2044,12 +2047,12 @@ fn clean_close_accounts_for_every_page() {
     {
         let db = open();
         let t = db.open_tree::<u64, String>("t").unwrap();
-        assert!(t.is_empty());
+        assert!(t.is_empty().unwrap());
         assert_eq!(t.get(&1).unwrap(), None);
         for k in 0..200u64 {
             t.put(&k, &format!("z{k}")).unwrap();
         }
-        assert_eq!(t.len(), 200);
+        assert_eq!(t.len().unwrap(), 200);
         assert_eq!(t.get(&199).unwrap().as_deref(), Some("z199"));
     }
     assert_every_page_accounted(path, "refill after empty");
@@ -2077,7 +2080,7 @@ fn clean_close_accounts_for_every_page() {
         for h in hs {
             h.join().unwrap();
         }
-        // Not `len()`: it undercounts under concurrent writers (ROADMAP).
+        assert_eq!(t.len().unwrap(), 1_200);
         for k in 0..1_200u64 {
             assert_eq!(t.get(&k).unwrap(), Some(format!("c{k}")), "key {k}");
         }
@@ -2117,10 +2120,6 @@ fn steady_updates_keep_file_size_bounded() {
     );
 }
 
-/// With unreadable metadata, `drop_tree` cannot know the tree's committed root.
-/// The catalog's root is from the last open (or the manifest's initial root),
-/// long replaced, and its pages may now belong to other trees: freeing from it
-/// would corrupt them. The drop must be refused with nothing changed.
 /// A crash leaves no freelist snapshot, so open rebuilds the freelist by
 /// walking the trees. A tree whose metadata is unreadable must not be walked
 /// from the manifest's initial root: commits have freed that page, and
@@ -2168,6 +2167,10 @@ fn crash_with_unreadable_metadata_opens_and_keeps_other_trees() {
     }
 }
 
+/// With unreadable metadata, `drop_tree` cannot know the tree's committed root.
+/// The catalog's root is from the last open (or the manifest's initial root),
+/// long replaced, and its pages may now belong to other trees: freeing from it
+/// would corrupt them. The drop must be refused with nothing changed.
 #[test]
 fn drop_tree_with_unreadable_metadata_is_refused() {
     use std::os::unix::fs::FileExt;

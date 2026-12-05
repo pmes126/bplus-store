@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use portable_atomic::AtomicU128;
 
@@ -131,10 +131,6 @@ pub trait TxnTracker {
     fn add_new(&mut self, node_id: NodeId);
     /// Records the staged tree height for this transaction.
     fn record_staged_height(&mut self, height: u64);
-    /// Records the staged entry count for this transaction.
-    fn record_staged_size(&mut self, size: u64);
-    /// Returns the staged entry count, or `None` if no size has been staged yet.
-    fn staged_size(&self) -> Option<u64>;
     /// Returns the staged tree height, or `None` if no height has been staged yet.
     fn staged_height(&self) -> Option<u64>;
     /// Returns `true` if `node_id` was allocated during this transaction
@@ -151,8 +147,6 @@ pub struct MetadataSnapshot {
     pub root_id: NodeId,
     /// Tree height at snapshot time.
     pub height: u64,
-    /// Approximate number of entries at snapshot time.
-    pub size: u64,
 }
 
 /// Staged (not yet committed) metadata produced by a write transaction.
@@ -162,8 +156,6 @@ pub struct StagedMetadata {
     pub root_id: NodeId,
     /// New tree height.
     pub height: u64,
-    /// New approximate entry count.
-    pub size: u64,
 }
 
 /// Holds the packed committed-metadata word used as the compare-exchange base.
@@ -193,8 +185,7 @@ pub struct BaseVersion {
 /// - **`commit_count`** (`AtomicUsize`): heuristic trigger for epoch advancement.
 ///   Uses `Relaxed` — no other memory location depends on its value.
 ///
-/// - **`size`** (`AtomicU64`): approximate entry count, published after durability with
-///   `Release`/read with `Acquire`; eventually-consistent with the root swap.
+/// The entry count is not stored: [`Self::count_entries`] walks the tree.
 pub struct BPlusTree<S, P>
 where
     S: NodeStorage + Send + Sync + 'static,
@@ -220,9 +211,6 @@ where
     committed: AtomicU128,
     /// Branching factor / order — constant for the life of the tree.
     order: u64,
-    /// Approximate entry count, published by the newest commit to write its
-    /// metadata (see `meta_writes`).
-    size: AtomicU64,
     /// Orders the metadata writes of this tree's commits. The CAS orders
     /// publication, but commits make themselves durable concurrently, so an
     /// older commit can reach its metadata write after a newer one. Held only
@@ -254,8 +242,6 @@ pub struct TransactionTracker {
     pub added: Vec<NodeId>,
     /// Staged tree height, if updated.
     pub staged_height: Option<u64>,
-    /// Staged entry count, if updated.
-    pub staged_size: Option<u64>,
     /// Pages allocated during this transaction (dirty set). Lookups are the
     /// hot path — every traversed node checks "is this dirty?" to decide
     /// COW-clone vs mutate-in-place — so a HashSet gives O(1) checks.
@@ -269,7 +255,6 @@ impl TransactionTracker {
             reclaimed: Vec::new(),
             added: Vec::new(),
             staged_height: None,
-            staged_size: None,
             dirty_pages: HashSet::new(),
         }
     }
@@ -284,12 +269,6 @@ impl TxnTracker for TransactionTracker {
     }
     fn record_staged_height(&mut self, height: u64) {
         self.staged_height = Some(height);
-    }
-    fn record_staged_size(&mut self, size: u64) {
-        self.staged_size = Some(size);
-    }
-    fn staged_size(&self) -> Option<u64> {
-        self.staged_size
     }
     fn staged_height(&self) -> Option<u64> {
         self.staged_height
@@ -313,8 +292,6 @@ pub struct WriteResult {
     pub staged_nodes: Vec<NodeId>,
     /// New tree height after the write.
     pub new_height: u64,
-    /// New approximate entry count after the write.
-    pub new_size: u64,
 }
 
 /// A cheaply clonable, shared handle to a [`BPlusTree`].
@@ -351,7 +328,7 @@ where
     }
 
     /// Inserts a key-value pair starting from `root_id`, using a caller-owned
-    /// tracker so that staged size/height accumulate across multiple calls.
+    /// tracker so that the staged height accumulates across multiple calls.
     pub fn put_with_root_tracked<K: AsRef<[u8]>, V: AsRef<[u8]>>(
         &self,
         key: K,
@@ -365,7 +342,6 @@ where
             reclaimed_nodes: std::mem::take(&mut collector.reclaimed),
             staged_nodes: std::mem::take(&mut collector.added),
             new_height: collector.staged_height.unwrap_or(self.inner.get_height()),
-            new_size: collector.staged_size.unwrap_or(self.inner.get_size()),
         };
         Ok(write_res)
     }
@@ -388,7 +364,6 @@ where
             reclaimed_nodes: std::mem::take(&mut collector.reclaimed),
             staged_nodes: std::mem::take(&mut collector.added),
             new_height: collector.staged_height.unwrap_or(self.inner.get_height()),
-            new_size: collector.staged_size.unwrap_or(self.inner.get_size()),
         };
         Ok(write_res)
     }
@@ -413,9 +388,15 @@ where
         self.inner.get_height()
     }
 
-    /// Returns the current approximate entry count.
-    pub fn get_size(&self) -> u64 {
-        self.inner.get_size()
+    /// Counts the entries of the current committed version; see
+    /// [`BPlusTree::count_entries`].
+    pub fn count_entries(&self) -> Result<u64, TreeError> {
+        self.inner.count_entries()
+    }
+
+    /// Returns `true` if the current committed version has no entries.
+    pub fn is_empty(&self) -> Result<bool, TreeError> {
+        self.inner.is_empty()
     }
 
     /// Returns a snapshot of the current committed metadata.
@@ -600,7 +581,6 @@ where
             commit_count: AtomicUsize::new(0),
             committed: AtomicU128::new(word),
             order,
-            size: AtomicU64::new(meta.size),
             meta_writes: std::sync::Mutex::new(MetaWrites {
                 txn_id: meta.txn_id,
                 slot: active_slot,
@@ -751,10 +731,6 @@ where
                 }
             }
 
-            let base_size = track.staged_size().unwrap_or_else(|| self.get_size());
-            if !found {
-                track.record_staged_size(base_size + 1);
-            }
             let base_height = track.staged_height().unwrap_or_else(|| self.get_height());
             track.record_staged_height(base_height);
 
@@ -1137,8 +1113,6 @@ where
 
         leaf_node.delete_at(idx)?;
 
-        let base_size = track.staged_size().unwrap_or_else(|| self.get_size());
-        track.record_staged_size(base_size.saturating_sub(1));
         // Height may decrease later if the root collapses.
         let base_height = track.staged_height().unwrap_or_else(|| self.get_height());
         track.record_staged_height(base_height);
@@ -1551,7 +1525,7 @@ where
             txn_id: new_txn_id,
             height: self.get_height(),
             order: self.get_order(),
-            size: self.get_size(),
+            size: 0,
             checksum: 0,
         })?;
 
@@ -1626,7 +1600,7 @@ where
                     txn_id: new_txn_id,
                     height: new_meta.height,
                     order: self.order,
-                    size: new_meta.size,
+                    size: 0,
                     checksum: 0,
                 };
 
@@ -1676,7 +1650,9 @@ where
     }
 
     /// Reconstructs a full [`Metadata`] from the publish word plus the out-of-word
-    /// fields (`id`, `order`, `size`). `checksum` is recomputed when written to disk.
+    /// fields (`id`, `order`). `size` is reserved and always 0 (the count is
+    /// not stored; see [`Self::count_entries`]). `checksum` is recomputed when
+    /// written to disk.
     fn reconstruct(&self, p: PackedMeta) -> Metadata {
         Metadata {
             root_node_id: p.root_node_id(),
@@ -1684,7 +1660,7 @@ where
             txn_id: p.txn_id(),
             height: p.height(),
             order: self.order,
-            size: self.size.load(Ordering::Acquire),
+            size: 0,
             checksum: 0,
         }
     }
@@ -1700,7 +1676,6 @@ where
         MetadataSnapshot {
             root_id: p.root_node_id(),
             height: p.height(),
-            size: self.size.load(Ordering::Acquire),
         }
     }
 
@@ -1714,9 +1689,51 @@ where
         self.snapshot().height()
     }
 
-    /// Returns the current approximate entry count.
-    pub fn get_size(&self) -> u64 {
-        self.size.load(Ordering::Acquire)
+    /// Counts the entries of the current committed version.
+    ///
+    /// The count is not stored, since it cannot be published atomically with
+    /// the root (it does not fit in the publish word). Instead this walks the
+    /// tree from the root under an epoch pin and sums each leaf's key count:
+    /// one page read per node, without decoding any entry. The result is exact
+    /// for one committed version.
+    pub fn count_entries(&self) -> Result<u64, TreeError> {
+        let _guard = self.epoch_mgr.pin();
+        let root_id = self.get_root_id();
+        self.count_leaf_keys(root_id, false)
+    }
+
+    /// Returns `true` if the current committed version has no entries.
+    /// Stops at the first non-empty leaf, so it reads one node per level on a
+    /// tree whose leftmost leaf has entries.
+    pub fn is_empty(&self) -> Result<bool, TreeError> {
+        let _guard = self.epoch_mgr.pin();
+        let root_id = self.get_root_id();
+        Ok(self.count_leaf_keys(root_id, true)? == 0)
+    }
+
+    /// Sums the key counts of the leaves under `root_id`, leftmost first. With
+    /// `stop_at_first`, returns as soon as a leaf has keys. The caller must
+    /// hold an epoch pin taken before `root_id` was read.
+    fn count_leaf_keys(&self, root_id: NodeId, stop_at_first: bool) -> Result<u64, TreeError> {
+        let mut total = 0u64;
+        let mut stack = vec![root_id];
+        while let Some(node_id) = stack.pop() {
+            let node = self
+                .read_node_view(node_id)?
+                .ok_or_else(|| TreeError::NodeNotFound(format!("node {node_id}")))?;
+            if node.is_internal() {
+                // Pushed in reverse, so the leftmost child is visited first.
+                for i in (0..node.children_len()?).rev() {
+                    stack.push(node.child_ptr_at(i)?);
+                }
+            } else {
+                total += node.keys_len() as u64;
+                if stop_at_first && total > 0 {
+                    break;
+                }
+            }
+        }
+        Ok(total)
     }
 
     /// Returns the B+ tree order (maximum number of children per internal node).
@@ -1741,8 +1758,7 @@ where
     ///
     /// The slot alternates per write, not by `txn_id` parity: skipped commits
     /// would otherwise let two writes in a row land in one slot, and a torn
-    /// write could then destroy the last good record. Publishes the entry
-    /// count with the record, so `len()` never goes backwards.
+    /// write could then destroy the last good record.
     fn write_metadata_if_newest(&self, metadata: &Metadata) -> Result<(), CommitError> {
         let mut last = self.meta_writes.lock().unwrap();
         if metadata.txn_id <= last.txn_id {
@@ -1759,7 +1775,6 @@ where
             txn_id: metadata.txn_id,
             slot,
         };
-        self.size.store(metadata.size, Ordering::Release);
         Ok(())
     }
 
@@ -1776,7 +1791,6 @@ where
         let word =
             PackedMeta::new(metadata.root_node_id, metadata.height, metadata.txn_id).to_raw();
         self.committed.swap(word, Ordering::SeqCst);
-        self.size.store(metadata.size, Ordering::Release);
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1814,7 +1828,6 @@ mod tests {
         let staged = StagedMetadata {
             root_id: 42,
             height: 3,
-            size: 10,
         };
 
         let res = tree.try_commit(&base, staged);
@@ -1838,14 +1851,12 @@ mod tests {
         let staged = StagedMetadata {
             root_id: 42,
             height: 3,
-            size: 10,
         };
         h.tree.try_commit(&base, staged).expect("commit ok");
 
         let m = h.tree.metadata();
         assert_eq!(m.root_node_id, 42);
         assert_eq!(m.height, 3);
-        assert_eq!(m.size, 10);
         assert_eq!(m.txn_id, 2);
 
         let (slot, txn, rid, hgt, _ord, sz) = h.storage.last_commit().unwrap();
@@ -1853,7 +1864,7 @@ mod tests {
         assert_eq!(txn, 2);
         assert_eq!(rid, 42);
         assert_eq!(hgt, 3);
-        assert_eq!(sz, 10);
+        assert_eq!(sz, 0, "the size field is reserved and written as 0");
 
         // Two flushes per commit: data pages first (durability ordering), then the
         // metadata page (the commit point).
@@ -1874,7 +1885,6 @@ mod tests {
         let staged = StagedMetadata {
             root_id: 42,
             height: 3,
-            size: 10,
         };
 
         let result = tree.try_commit(&base, staged);
@@ -1900,7 +1910,6 @@ mod tests {
                         StagedMetadata {
                             root_id: 100 + i,
                             height: 3,
-                            size: i,
                         },
                     )
                     .is_ok()
@@ -1929,7 +1938,6 @@ mod tests {
                     StagedMetadata {
                         root_id: 200 + i,
                         height: 3,
-                        size: i,
                     },
                 )
                 .unwrap();
@@ -1964,7 +1972,6 @@ mod tests {
                         let staged = StagedMetadata {
                             root_id: 7,
                             height: 1,
-                            size: 0,
                         };
                         match tree.try_commit(&base, staged) {
                             Ok(()) => done += 1,
@@ -1999,11 +2006,7 @@ mod tests {
     fn a_stale_metadata_write_is_skipped() {
         let h = test_tree::<TestStorage>(TestStorage::new(), 128);
         let base = |w| BaseVersion { base_word: w };
-        let staged = |root_id| StagedMetadata {
-            root_id,
-            height: 1,
-            size: 0,
-        };
+        let staged = |root_id| StagedMetadata { root_id, height: 1 };
         h.tree
             .try_commit(&base(h.tree.base_word()), staged(10))
             .unwrap(); // txn 2 → B
@@ -2042,7 +2045,6 @@ mod tests {
         let staged = StagedMetadata {
             root_id: 42,
             height: 3,
-            size: 10,
         };
 
         let result = tree.try_commit(&base, staged);
@@ -2071,7 +2073,6 @@ mod tests {
         let staged = StagedMetadata {
             root_id: 42,
             height: 3,
-            size: 10,
         };
 
         let md_before = tree.metadata(); // Ensure metadata is still valid
