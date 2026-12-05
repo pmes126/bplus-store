@@ -149,7 +149,7 @@ snapshot; it never blocks writers. Writers retire replaced pages with the commit
 a page is freed only when no reader pinned before that epoch is still pinned. Pins are re-entrant: a `get` or `put` on any
 tree of the same database, issued inside a `RangeIter` loop on the same thread (e.g. looking
 up a related key in another tree), keeps the iterator's snapshot protected. Pin and unpin
-take a mutex.
+are lock-free: one CAS and a fence on a reader slot.
 
 ---
 

@@ -507,9 +507,8 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         ) {
             let node_pages = collect_tree_pages(self.node_storage.as_ref(), meta.root_node_id)?;
             let retire_epoch = self.epoch_mgr.advance();
-            for page_id in node_pages {
-                self.epoch_mgr.add_reclaim_candidate(retire_epoch, page_id);
-            }
+            self.epoch_mgr
+                .add_reclaim_candidates(retire_epoch, node_pages);
             for page_id in self.epoch_mgr.reclaim(self.epoch_mgr.oldest_active()) {
                 self.node_storage.free_node(page_id)?;
             }
