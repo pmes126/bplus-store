@@ -10,8 +10,6 @@ use crate::bplustree::tree::TreeError;
 use crate::storage::NodeStorage;
 use crate::storage::epoch::{EpochManager, ReaderGuard};
 
-use std::sync::Arc;
-
 /// A stack frame recording which child was last descended into.
 struct TraversalFrame {
     node_id: NodeId,
@@ -37,7 +35,7 @@ pub struct BPlusTreeIter<'a, S: NodeStorage> {
     done: bool,
     /// Pinned epoch — keeps COW pages alive for the duration of the scan.
     /// Declared last so it is dropped after `leaf` and `stack`.
-    _guard: ReaderGuard,
+    _guard: ReaderGuard<'a>,
 }
 
 impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
@@ -47,7 +45,7 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
     pub fn new(
         storage: &'a S,
         root_id: NodeId,
-        epoch_mgr: &Arc<EpochManager>,
+        epoch_mgr: &'a EpochManager,
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<Self, TreeError> {

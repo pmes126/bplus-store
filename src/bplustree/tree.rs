@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use portable_atomic::AtomicU128;
 
@@ -11,7 +11,6 @@ use crate::bplustree::packed_meta::PackedMeta;
 use crate::database::metadata::Metadata;
 use crate::keyfmt::KeyFormat;
 use crate::page::PageError;
-use crate::storage::epoch::COMMIT_COUNT;
 use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::{MetadataError, MetadataManager};
 use crate::storage::{HasEpoch, NodeStorage, PageStorage, StorageError};
@@ -182,9 +181,6 @@ pub struct BaseVersion {
 ///   are visible.  Rollback stores (on metadata-write failure) use `Release` to pair with
 ///   readers' `Acquire`.
 ///
-/// - **`commit_count`** (`AtomicUsize`): heuristic trigger for epoch advancement.
-///   Uses `Relaxed` — no other memory location depends on its value.
-///
 /// The entry count is not stored: [`Self::count_entries`] walks the tree.
 pub struct BPlusTree<S, P>
 where
@@ -205,7 +201,6 @@ where
     max_keys: usize,
     min_internal_keys: usize,
     min_leaf_keys: usize,
-    commit_count: AtomicUsize,
     /// Packed `(root_node_id, height, txn_id)` publish word ([`PackedMeta`]).
     /// The monotonic `txn_id` makes the commit CAS ABA-safe by construction.
     committed: AtomicU128,
@@ -579,7 +574,6 @@ where
             max_keys: order as usize - 1,
             min_internal_keys: (order as usize).div_ceil(2) - 1,
             min_leaf_keys: (order as usize - 1).div_ceil(2),
-            commit_count: AtomicUsize::new(0),
             committed: AtomicU128::new(word),
             order,
             meta_writes: std::sync::Mutex::new(MetaWrites {
@@ -1536,8 +1530,6 @@ where
         let new_word = PackedMeta::new(new_root_id, current.height(), new_txn_id);
         self.committed.store(new_word.to_raw(), Ordering::Release);
 
-        self.commit_count.fetch_add(1, Ordering::Relaxed);
-
         let _new_epoch = self.epoch_mgr.advance();
 
         let safe_epoch = self.epoch_mgr.oldest_active();
@@ -1545,10 +1537,6 @@ where
             .reclaim(safe_epoch)
             .into_iter()
             .try_for_each(|pid| self.storage.free_node(pid))?;
-
-        if (self.commit_count.load(Ordering::Relaxed) as u64) % COMMIT_COUNT == 0 {
-            self.epoch_mgr.advance(); // Pin new epoch for reclamation
-        }
         Ok(())
     }
 
@@ -1618,17 +1606,11 @@ where
                 self.storage
                     .flush()
                     .map_err(|e| CommitError::NotDurable(format!("flushing metadata: {e}")))?;
-                // Reclamation of old nodes is deferred until after the new metadata is durable and
-                // visible.
+                // The new root is durable. Advance the epoch, so the caller can
+                // retire the replaced pages at an epoch newer than any reader of the
+                // old root; the caller then runs the reclaim pass
+                // (`WriteTransaction::commit`).
                 self.epoch_mgr.advance();
-                let safe_epoch = self.epoch_mgr.oldest_active();
-                self.epoch_mgr
-                    .reclaim(safe_epoch)
-                    .into_iter()
-                    .try_for_each(|nid| self.storage.free_node(nid))?;
-                if (self.commit_count.load(Ordering::Relaxed) as u64) % COMMIT_COUNT == 0 {
-                    self.epoch_mgr.advance(); // Pin new epoch for reclamation
-                }
 
                 Ok(())
             }

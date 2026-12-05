@@ -6,34 +6,6 @@ Current release: **0.7.2** (pre-1.0). Fixed items are recorded in
 1.0 is a semver commitment: a frozen public API and an on-disk format that 1.x
 releases will not break.
 
-## Reader-slot redesign
-
-Replaces the `active_readers` mutex, which every read takes twice. Must keep
-the re-entrancy of the current registry (a per-thread depth), and the guard,
-and so `RangeIter`, must stay `Send`: async code holds a scan across `.await`
-on a multi-thread runtime (`handles_are_send_and_sync`,
-`range_iter_streams_across_await_on_multi_thread_runtime`).
-
-- [ ] Fixed array of cache-padded `AtomicU64` slots, each packing an epoch and
-  a nesting depth (0 = unpinned); a thread claims a slot once and caches its
-  index in thread-local storage.
-- [ ] Pin: CAS on the thread's own slot (uncontended). The outermost pin sets
-  the epoch and depth 1, then a `SeqCst` fence before reading tree state
-  (Acquire/Release alone does not order the store before the reclaimer's scan);
-  a nested pin increments the depth and keeps the oldest epoch.
-- [ ] Unpin: CAS the depth down on the slot the guard recorded, from whichever
-  thread drops it; depth 0 clears the slot. Reclaimer: minimum epoch over
-  pinned slots, without a lock.
-- [ ] The depth lives in the slot, not in a thread-local counter as in
-  crossbeam-epoch: a thread-local would be decremented on the thread that drops
-  the guard, not the one that pinned, so the guard would have to be `!Send`.
-  Decided; LMDB's `MDB_NOTLS` makes the same choice for the same reason.
-- [ ] Thread exit: a guard can outlive the thread that pinned (moved to another
-  thread), so the slot is freed for reuse only when both the thread has exited
-  and its depth is 0, by whichever happens last. Support several
-  `EpochManager`s per thread.
-- [ ] Loom model of pin versus reclaim.
-
 ## Known limitations
 
 - **Merge declines for oversized variable-length entries.** Two underfull nodes
@@ -55,6 +27,10 @@ on a multi-thread runtime (`handles_are_send_and_sync`,
   the deltas back to the last written version and stores the count in the
   reserved `size` field. Two empty transactions on one base build the same
   word, so entries must count their registrations.
+- **At most 262,144 reader pins alive at once.** Each live guard (an open
+  `RangeIter`, or an operation in progress) holds a reader slot; the slot array
+  grows to 4,096 chunks of 64, and a pin beyond that panics. The array never
+  shrinks while the database is open (8 KB per 64 slots).
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
 - **`KeyLimits` is not enforced.** It is written to the manifest's `CreateTree`
   record but discarded when the catalog replays it (`database/catalog.rs`).
@@ -77,6 +53,14 @@ on a multi-thread runtime (`handles_are_send_and_sync`,
   concurrent writers, and it closes the fail-stop window: an `fdatasync`
   overlapping a failing one can return `Ok`, since Linux reports a writeback
   error once per open file (see ARCHITECTURE *Fail-stop*).
+  A batch is also the natural epoch: one `advance` after the batch's CASes,
+  every commit in it retiring its replaced pages at that epoch, and one reclaim
+  pass per batch. That groups commits into epochs (fewer advances, each of
+  which invalidates the `global_epoch` line every reader reads, and fewer
+  deferred-page groups) without delaying any page beyond the batch's own
+  durability step. Safe because every CAS in the batch precedes the advance.
+  Today each commit advances once; an earlier periodic extra advance
+  (`COMMIT_COUNT`) did not group anything and was removed.
 
 - [ ] **Fail-stop on more fatal errors.** A failed commit fsync poisons the
   database. Not yet: corruption found at runtime (needs per-page checksums to tell
@@ -90,6 +74,11 @@ on a multi-thread runtime (`handles_are_send_and_sync`,
   (`tree::commit::try_commit_failure`) fires before anything is written.
 - [ ] **Crash harness**: crash at every failpoint, reopen, and verify the last
   committed state with no partial commits.
+- [ ] **Loom model of pin versus reclaim** (`storage/epoch.rs`). The stress test
+  `pinned_readers_never_reach_a_freed_page` catches a reclaimer that misses
+  slots, but not the two orderings the proof rests on (the fence after a pin;
+  the global epoch read before the reclaimer's scan): their windows are too
+  narrow to hit by chance.
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`
   (consider `#[non_exhaustive]`), and the `KeyCodec`/`ValueCodec` error type.
   Their `Send`/`Sync` bounds are part of the API and already pinned by
