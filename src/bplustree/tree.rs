@@ -520,9 +520,10 @@ where
         )
     }
 
-    /// Returns a clone of the shared epoch manager.
-    pub fn epoch_mgr(&self) -> Arc<EpochManager> {
-        Arc::clone(&self.inner.epoch_mgr)
+    /// Returns the shared epoch manager, borrowed from the tree: callers use
+    /// it within a call, so no reference count is touched.
+    pub fn epoch_mgr(&self) -> &EpochManager {
+        &self.inner.epoch_mgr
     }
 
     /// Runs a reclamation pass, freeing any deferred pages that are safe to
@@ -1741,18 +1742,6 @@ where
         self.order
     }
 
-    /// Registers a node for deferred reclamation after the current epoch retires.
-    pub fn reclaim_node(&self, node_id: NodeId) -> Result<(), TreeError> {
-        let epoch = self
-            .epoch_mgr
-            .get_current_thread_epoch()
-            .ok_or(TreeError::Invariant(
-                "failed to get epoch for current thread",
-            ))?;
-        self.epoch_mgr.add_reclaim_candidate(epoch, node_id);
-        Ok(())
-    }
-
     /// Writes `metadata` to the tree's next slot, unless a newer commit has
     /// already written its own, which covers this one (it was built on it).
     ///
@@ -1795,8 +1784,8 @@ where
 
     #[cfg(any(test, feature = "testing"))]
     /// Returns the epoch manager; for testing only.
-    pub fn get_epoch_mgr(&self) -> Arc<EpochManager> {
-        Arc::clone(&self.epoch_mgr)
+    pub fn get_epoch_mgr(&self) -> &EpochManager {
+        &self.epoch_mgr
     }
 }
 
