@@ -9,20 +9,29 @@ releases will not break.
 ## Reader-slot redesign
 
 Replaces the `active_readers` mutex, which every read takes twice. Must keep
-the re-entrancy of the current registry (a per-thread depth).
+the re-entrancy of the current registry (a per-thread depth), and the guard,
+and so `RangeIter`, must stay `Send`: async code holds a scan across `.await`
+on a multi-thread runtime (`handles_are_send_and_sync`,
+`range_iter_streams_across_await_on_multi_thread_runtime`).
 
-- [ ] Fixed array of cache-padded `AtomicU64` slots (0 = unpinned); a thread
-  claims a slot once and caches its index in thread-local storage.
-- [ ] Pin: store the epoch, then a `SeqCst` fence before reading tree state
-  (Acquire/Release alone does not order the store before the reclaimer's scan).
-- [ ] Unpin: store 0. Reclaimer: minimum over non-zero slots, without a lock.
-- [ ] Nesting: set the slot on the outermost pin only and clear it when the depth
-  returns to 0. Decide where the depth lives: a thread-local counter, as in
-  crossbeam-epoch (cheapest; the guard, and so `RangeIter`, becomes `!Send`), or
-  packed with the epoch in the slot and updated by CAS (guards record their slot
-  index and stay `Send`).
-- [ ] Release the slot on thread exit; support several `EpochManager`s per
-  thread.
+- [ ] Fixed array of cache-padded `AtomicU64` slots, each packing an epoch and
+  a nesting depth (0 = unpinned); a thread claims a slot once and caches its
+  index in thread-local storage.
+- [ ] Pin: CAS on the thread's own slot (uncontended). The outermost pin sets
+  the epoch and depth 1, then a `SeqCst` fence before reading tree state
+  (Acquire/Release alone does not order the store before the reclaimer's scan);
+  a nested pin increments the depth and keeps the oldest epoch.
+- [ ] Unpin: CAS the depth down on the slot the guard recorded, from whichever
+  thread drops it; depth 0 clears the slot. Reclaimer: minimum epoch over
+  pinned slots, without a lock.
+- [ ] The depth lives in the slot, not in a thread-local counter as in
+  crossbeam-epoch: a thread-local would be decremented on the thread that drops
+  the guard, not the one that pinned, so the guard would have to be `!Send`.
+  Decided; LMDB's `MDB_NOTLS` makes the same choice for the same reason.
+- [ ] Thread exit: a guard can outlive the thread that pinned (moved to another
+  thread), so the slot is freed for reuse only when both the thread has exited
+  and its depth is 0, by whichever happens last. Support several
+  `EpochManager`s per thread.
 - [ ] Loom model of pin versus reclaim.
 
 ## Known limitations
@@ -83,6 +92,8 @@ the re-entrancy of the current registry (a per-thread depth).
   committed state with no partial commits.
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`
   (consider `#[non_exhaustive]`), and the `KeyCodec`/`ValueCodec` error type.
+  Their `Send`/`Sync` bounds are part of the API and already pinned by
+  `handles_are_send_and_sync`.
 - [ ] **Format freeze with compatibility tests**: golden-bytes tests per on-disk
   structure (pinning field order, sizes, byte order, checksum algorithm and
   coverage), and a committed 1.0 database that every later release must open.
