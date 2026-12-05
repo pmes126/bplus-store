@@ -16,6 +16,10 @@ path to a stable 1.0.0.
   same for the client and waits for in-flight writes.
 - `ApiError::TreeDropped`, `ApiError::InUse`.
 - `ROADMAP.md`: limitations and the path to 1.0.
+- **`Send`/`Sync` guarantee.** `Db`, `Tree`, `RangeIter`, and `WriteTxn` are
+  `Send` (`Db` and `Tree` also `Sync`), pinned by a compile-time test; a test
+  streams a scan across `.await` on a multi-thread tokio runtime while another
+  task commits. The planned lock-free reader registry keeps guards `Send`.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;

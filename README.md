@@ -78,6 +78,25 @@ for entry in tree.range(&0, &100)? {
 
 Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/bytes_api.rs`).
 
+**Async.** `Db`, `Tree`, `RangeIter`, and `WriteTxn` are `Send` (`Db` and `Tree` also `Sync`),
+so a scan can be held across `.await` in a task on a multi-thread runtime, which may resume
+it on another worker. It still reads one snapshot, however long the client takes:
+
+```rust
+async fn export(tree: Arc<Tree<u64, String>>, mut sock: TcpStream) -> anyhow::Result<()> {
+    for entry in tree.range_from(&0)? {                  // snapshot fixed here
+        let (k, v) = entry?;
+        sock.write_all(format!("{k}={v}\n").as_bytes()).await?;   // may resume elsewhere
+    }
+    Ok(())
+}
+tokio::spawn(export(Arc::clone(&tree), sock));
+```
+
+Calls are synchronous: a commit waits for `fdatasync` on the calling thread, so move heavy
+writes off the async workers (e.g. `tokio::task::spawn_blocking`). While a scan is open, pages
+replaced by later commits cannot be reused, so a scan held open for a long time grows the file.
+
 ---
 
 ## API

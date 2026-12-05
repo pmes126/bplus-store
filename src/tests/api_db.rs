@@ -2216,3 +2216,109 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
         assert_eq!(b.get(&k).unwrap(), Some(format!("b{k}")), "b key {k}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Thread safety
+// ---------------------------------------------------------------------------
+
+/// The handles must stay `Send` (and `Db`/`Tree` `Sync`): async code holds a
+/// `RangeIter` across `.await` in `tokio::spawn`, which requires a `Send`
+/// future. Fails to compile if a change (e.g. a thread-bound epoch guard)
+/// breaks it. Part of the public API; see ROADMAP, *Reader-slot redesign*.
+#[test]
+fn handles_are_send_and_sync() {
+    use crate::api::{RangeIter, Tree, WriteTxn};
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    send::<Db>();
+    sync::<Db>();
+    send::<Tree<u64, String>>();
+    sync::<Tree<u64, String>>();
+    send::<RangeIter<'static, u64, String>>();
+    send::<WriteTxn<'static, u64, String>>();
+}
+
+/// A spawned task streams a scan, suspending at an `.await` after every entry,
+/// so the multi-thread scheduler can resume it, and finally drop the iterator,
+/// on another worker than the one that pinned. Halfway through, it waits while
+/// another task commits overwrites and inserts. The scan must see exactly its
+/// snapshot, and its pin must be released wherever it is dropped: afterwards a
+/// commit with no reader pinned frees every deferred page.
+#[test]
+fn range_iter_streams_across_await_on_multi_thread_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = Arc::new(db.create_tree::<u64, String>("t", 16).unwrap());
+    let mut txn = tree.txn();
+    for k in 0..2_000u64 {
+        txn.insert(&k, &format!("v{k}"));
+    }
+    txn.commit().unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .build()
+        .unwrap();
+    // Set once the scan's snapshot is fixed, so every write comes after it.
+    let pinned = Arc::new(AtomicBool::new(false));
+    // Plays the slow client: the scan stalls halfway, like a handler whose
+    // socket buffer is full, until the writer has committed. This forces the
+    // commits to happen while the scan is open and pinned.
+    let client_ready = Arc::new(AtomicBool::new(false));
+
+    let scan = rt.spawn({
+        let (tree, pinned, client_ready) = (
+            Arc::clone(&tree),
+            Arc::clone(&pinned),
+            Arc::clone(&client_ready),
+        );
+        async move {
+            let mut seen = Vec::new();
+            let iter = tree.range_from(&0).unwrap(); // the snapshot is fixed here
+            pinned.store(true, Ordering::Release);
+            for item in iter {
+                seen.push(item.unwrap());
+                if seen.len() == 1_000 {
+                    // The client stops reading until the writes are done.
+                    while !client_ready.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tokio::task::yield_now().await; // may resume on another worker
+            }
+            seen
+        }
+    });
+    let writer = rt.spawn({
+        let (tree, pinned, client_ready) = (
+            Arc::clone(&tree),
+            Arc::clone(&pinned),
+            Arc::clone(&client_ready),
+        );
+        async move {
+            while !pinned.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            for k in 0..200u64 {
+                tree.put(&k, &format!("w{k}")).unwrap(); // overwrite
+                tree.put(&(k + 10_000), &"new".to_string()).unwrap(); // insert
+                tokio::task::yield_now().await;
+            }
+            client_ready.store(true, Ordering::Release);
+        }
+    });
+    let seen = rt.block_on(scan).unwrap();
+    rt.block_on(writer).unwrap();
+
+    let expected: Vec<(u64, String)> = (0..2_000u64).map(|k| (k, format!("v{k}"))).collect();
+    assert_eq!(seen, expected, "the scan sees exactly its snapshot");
+
+    tree.put(&0, &"after".to_string()).unwrap();
+    assert!(
+        db.deferred_pages().is_empty(),
+        "the scan's pin is released, wherever the iterator was dropped"
+    );
+}
