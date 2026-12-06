@@ -10,8 +10,7 @@
 //! # Reader slots
 //!
 //! Pins live in a lock-free array of cache-padded slots, one per live guard
-//! (not per thread, as LMDB's `MDB_NOTLS` gives each read transaction its own
-//! slot). A slot holds the pinned epoch, or [`FREE`]. Pinning claims a free
+//! . A slot holds the pinned epoch, or [`FREE`]. Pinning claims a free
 //! slot with one CAS, starting at a per-thread hint so threads settle on
 //! distinct slots; unpinning stores `FREE`, from whichever thread drops the
 //! guard, so guards are `Send`. A nested pin (a `get` inside a `RangeIter`
@@ -24,14 +23,7 @@
 //! Reader: claim a slot with epoch `e` (`SeqCst` CAS), `SeqCst` fence, then
 //! read the root. Reclaimer ([`EpochManager::oldest_active`]): load the
 //! global epoch `g`, `SeqCst` fence, then scan the slots; pages retired at
-//! epochs up to the minimum pinned epoch (or `g` if none) are freed. A commit
-//! publishes its root (CAS) before the `advance` that yields the epoch its
-//! replaced pages are retired at. By the fence rules, either the scan sees
-//! the reader's slot, so nothing at or after `e` is freed, and anything
-//! retired at or before `e` was replaced by a commit whose root CAS precedes
-//! the reader's root load; or the scan misses it, so the reader's fence
-//! follows the reclaimer's, and every commit counted in `g` is visible to the
-//! reader's root load. Either way the reader's version holds no freed page.
+//! epochs up to the minimum pinned epoch (or `g` if none) are freed.
 
 use crate::bplustree::NodeId;
 use std::cell::Cell;
