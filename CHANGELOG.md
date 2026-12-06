@@ -47,6 +47,18 @@ path to a stable 1.0.0.
   pages in one batch (one lock, not one per page), and a commit runs one
   reclaim pass, after retiring, instead of two. The tree lends its epoch
   manager instead of cloning an `Arc` per call.
+- **Group commit on flush.** `FilePageStorage::flush` keeps at most one
+  `fdatasync` in flight; callers that arrive while it runs share the next one
+  (leader/follower). Concurrent writers no longer issue one sync each, which on
+  btrfs stalled for seconds with three or more writers, and a failed sync now
+  fails every commit it covered, closing the window in which an overlapping
+  `fdatasync` could report a false success. Durability is unchanged.
+  `bench_durable_writers` (one tree per writer, btrfs on NVMe): 8 writers
+  commit about 3,000 times per second steadily, where the median was 26 with
+  runs from 8 to 3,100; 4 writers about 2,100, where unstalled runs matched
+  that and stalled ones fell to 180. Cost: with 2 writers, about 1,300 per
+  second against 1,700 for an unstalled run, since their syncs no longer
+  overlap. 1 writer is unchanged.
 - **`Tree::len()` and `Tree::is_empty()` return `Result` (breaking API)**, and
   `len()` is now O(n): it counts the entries of the latest committed version by
   walking the tree, instead of reading a stored count. The metadata `size`

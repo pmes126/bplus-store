@@ -67,6 +67,10 @@ harness = false
 name = "bench_contention"
 harness = false
 
+[[bench]]
+name = "bench_durable_writers"
+harness = false
+
 [workspace.lints.clippy]
 pedantic = "warn"
 nursery = "warn"
