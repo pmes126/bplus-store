@@ -55,7 +55,7 @@ tree_spec    TreeId, KeyEncodingId, KeyLimits                       src/tree_spe
 Intended order, bottom to top: page → storage → bplustree → database → api. In practice
 `storage`, `bplustree`, and `database` share types in both directions (`NodeId`/`NodeView`
 are defined in `bplustree` but used by `storage`; `Metadata` is defined in `database` but
-used by `storage` and `bplustree`). `tree_spec` and the lower layers no longer import from
+used by `storage` and `bplustree`). `tree_spec` and the lower layers do not import from
 `api`.
 
 ---
@@ -335,11 +335,11 @@ writes in a row to one slot, and a torn write would then destroy the last good r
 ### Entry count
 
 The entry count is not stored. A stored count would have to be published atomically with
-the root, and the publish word has no room for it; kept beside the word, it lagged behind
-the root, and racing commits on one tree lost each other's updates. `len()` instead pins
-an epoch, reads the root, and walks the tree, summing each leaf's `key_count` header: one
-page read per node, no entry decoded, exact for that one version. `is_empty()` stops at
-the first non-empty leaf.
+the root, and the publish word has no room for it; kept beside the word, it would lag
+behind the root, and racing commits on one tree would lose each other's updates. `len()`
+instead pins an epoch, reads the root, and walks the tree, summing each leaf's `key_count`
+header: one page read per node, no entry decoded, exact for that one version. `is_empty()`
+stops at the first non-empty leaf.
 
 An O(1) count is possible without changing the format: each commit records
 `new word → (base word, delta)` before its CAS, and the metadata write sums deltas back to
@@ -351,6 +351,39 @@ The second `fdatasync` makes the commit durable. A crash before it leaves the pr
 commit, or the new one if its metadata reached disk intact. Pages written for a commit that
 did not become durable are unreachable and are returned to the freelist by the rebuild on
 the next open.
+
+### Group flush
+
+Every tree shares one data file, and `fdatasync` works on the whole file: it makes
+durable every write that reached the page cache before the call started.
+`FilePageStorage::flush` lets one `fdatasync` serve many callers (leader/follower, as in
+PostgreSQL's WAL flush). State behind one mutex: `requested` (tickets handed out),
+`durable` (every ticket up to it is on disk), `flushing`, `failed`.
+
+```
+flush():
+  ticket = ++requested                 (the caller's writes are already in the page cache)
+  loop:
+    durable >= ticket  → Ok            (an earlier sync covered it)
+    failed             → Err
+    flushing           → wait on the condvar
+    else lead: flushing = true; target = requested; unlock
+               fdatasync
+               lock; flushing = false; durable = target (or failed = true); notify_all
+```
+
+- The leader reads `target` before its sync starts, so every ticket up to it belongs to
+  a write the sync covers. A ticket taken during the sync may belong to a write the sync
+  missed; that caller waits, and one sync then covers everyone who arrived meanwhile.
+- At most one `fdatasync` is in flight. Syncs per second are bounded by the device, not
+  by the number of writers; a larger batch costs no extra sync.
+- Durability is unchanged: `flush` returns only after a sync that started after the
+  caller's writes, so pages still reach disk before the metadata that points to them.
+- Latency: a caller that arrives during a sync waits for it and then one more, at most
+  about two sync times per `flush`. `bench_durable_writers` on btrfs/NVMe, commits/s:
+  about 1,170 with 1 writer, 1,300 with 2, 2,100 with 4, 3,000 with 8.
+- `durable` is checked before `failed`: a caller covered by an earlier successful sync
+  returns `Ok` even if a later sync failed before it woke.
 
 ### Fail-stop
 
@@ -364,11 +397,8 @@ retried: after a failure the kernel may drop the dirty pages and report a later
   `RebaseRequired`; any other error is returned without freeing the staged pages, which
   the published root may reference.
 - `FilePageStorage::flush` fails permanently after its first failure, so a commit in
-  flight on another tree cannot report success once the flag is set. Flushes are not
-  serialised, to keep writers on different trees independent; the cost is a window:
-  Linux reports a writeback error once per open file, so an `fdatasync` overlapping the
-  failing one can return `Ok`, falsely if its own pages were in the failed writeback.
-  Group commit closes it (all waiters share one `fdatasync` and its result).
+  flight on another tree cannot report success once the flag is set. A failed sync
+  fails every caller it covered (see *Group flush*).
 - The API poisons the database (`Database::poison`): it stores the cause, and
   `checkpoint_freelist` then refuses (from `Drop` and from `Db::close` alike), since the
   in-memory freelist may list pages the durable roots still use. Every
@@ -550,8 +580,7 @@ and short string values, one `put` per entry:
 | 25,000 | 3 | 3,304 | 404.2 | 8.2× | 135 |
 
 Small databases are dominated by fixed costs: 16 reserved pages (64 KB) and two metadata
-pages per tree. Until the root-page leak was fixed, every commit also leaked its previous
-root, about 4 KB per `put` (269× at 5,000 entries, 256× at 25,000). For reference, typical
+pages per tree. For reference, typical
 space amplification is 10–30× for LSM trees, 2–5× for in-place B-trees with a WAL, and
 3–10× for COW B-trees such as LMDB.
 
@@ -570,27 +599,13 @@ build internal nodes bottom-up, CAS the new root) is estimated at ~129 pages and
 
 ---
 
-## Concurrency bug history
-
-| Bug | Cause | Fix |
-|-----|-------|-----|
-| Reader's pages freed under it | `pin()` read the epoch, then registered; a reclaim could run in between | load and register under one lock |
-| Nested pin unregisters the outer reader (reproduced: a same-thread `put` inside a 3,000-key scan returned a post-snapshot value; the scan stopped after 72 keys) | one registry entry per thread; the inner pin overwrote it and the inner guard removed it | internal `*_inner` methods stopped pinning; then the registry became re-entrant (per-thread depth, oldest epoch kept) |
-| `WriteTransaction::commit` read freed pages | the replay walked the tree without a guard | pin for the replay, unpin before `try_commit` |
-| Writers walked freed pages: `tree invariant violated` (about one round in 100, 4 writers × 200 puts on an order-8 tree) | the root was read before the replay's pin, at `txn()` and before each retry; a commit in between freed and reused its pages. `range` had the same window | load base word and root under the pin, per attempt; `range` pins before reading the root |
-| Acknowledged commit lost after a crash (up to ~10% of metadata writes stale with 8 writers on one tree, btrfs) | the durability phase after the CAS was unordered; a delayed commit overwrote a newer one's slot | per-tree guard: write only if newest, alternate slots per write |
-| Failed fsync: published pages freed, error hidden as `TxnAborted` | `WriteTransaction` treated every commit error as a lost CAS race: it queued the published root's pages for reuse and retried on top of it | retry only on `RebaseRequired`; fail-stop on `NotDurable` |
-| Lost keys under concurrent writers (1–5 per 500-key round) | ABA: `AtomicPtr<Metadata>` CAS matched a reused heap address | CAS on a packed `AtomicU128` with a monotonic `txn_id` |
-
----
-
 ## Future directions
 
 Scheduled phases are in ROADMAP. Design notes:
 
 - **WAL.** Not needed for durability. Useful for replication (the commit stream to ship),
-  group commit (one fsync for several transactions), and recovering leaked pages without
-  the full-tree walk.
+  one fsync per commit instead of two (group commit already shares syncs between
+  commits, see *Group flush*), and recovering leaked pages without the full-tree walk.
 - **Compaction.** Walk live pages, assign them contiguous IDs in a new file, swap files.
 - **Replication.** Ship committed changes to followers that serve reads from local
   snapshots; ROADMAP Phase 3 plans this on a Raft-replicated log.

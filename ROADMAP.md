@@ -46,21 +46,17 @@ releases will not break.
 
 ## Path to 1.0
 
-- [ ] **Group commit.** One flusher batches the commits waiting for durability
-  into one `fdatasync` and gives all of them its result; it keeps the per-tree
-  "write only newer metadata" rule, writing the newest record per tree once per
-  batch. Fewer fsyncs under
-  concurrent writers, and it closes the fail-stop window: an `fdatasync`
-  overlapping a failing one can return `Ok`, since Linux reports a writeback
-  error once per open file (see ARCHITECTURE *Fail-stop*).
-  A batch is also the natural epoch: one `advance` after the batch's CASes,
-  every commit in it retiring its replaced pages at that epoch, and one reclaim
-  pass per batch. That groups commits into epochs (fewer advances, each of
-  which invalidates the `global_epoch` line every reader reads, and fewer
-  deferred-page groups) without delaying any page beyond the batch's own
-  durability step. Safe because every CAS in the batch precedes the advance.
-  Today each commit advances once; an earlier periodic extra advance
-  (`COMMIT_COUNT`) did not group anything and was removed.
+- [ ] **Commit-level batching** (follow-up to the group flush, see ARCHITECTURE
+  *Group flush*). `flush` already shares one `fdatasync` among concurrent callers.
+  Batching whole commits would go further: write the newest metadata record per
+  tree once per batch instead of once per commit, and make the batch the
+  natural epoch: one `advance` after the batch's CASes, every commit in it
+  retiring its replaced pages at that epoch, and one reclaim pass per batch.
+  That groups commits into epochs (fewer advances, each of which invalidates
+  the `global_epoch` line every reader reads, and fewer deferred-page groups)
+  without delaying any page beyond the batch's own durability step. Safe
+  because every CAS in the batch precedes the advance. Today each commit
+  advances once.
 
 - [ ] **Fail-stop on more fatal errors.** A failed commit fsync poisons the
   database. Not yet: corruption found at runtime (needs per-page checksums to tell

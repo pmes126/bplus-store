@@ -18,7 +18,8 @@ crash-safe COW B+-trees with snapshot isolation. Differences:
 
 - **Concurrent writers.** LMDB and BoltDB serialise writes behind one writer lock. Here
   each tree commits by CAS on its own 128-bit metadata word: writers on different trees
-  never conflict; writers on the same tree retry. Not yet benchmarked against LMDB or redb.
+  never conflict; writers on the same tree retry. Concurrent commits share `fdatasync`s
+  (group commit). Not yet benchmarked against LMDB or redb.
 - **No WAL.** Crash safety comes from immutable COW pages and alternating A/B metadata
   slots with CRC-32C.
 - **Bounded page cache.** Decoded nodes are cached in a CLOCK-Pro cache (`quick_cache`,
@@ -32,7 +33,8 @@ crash-safe COW B+-trees with snapshot isolation. Differences:
 ## Features
 
 - COW page mutation over 4 KB slotted pages
-- Concurrent writers with CAS commits; batched write transactions
+- Concurrent writers with CAS commits; batched write transactions; group commit (concurrent
+  commits share one `fdatasync`)
 - Snapshot range iteration (cursor over a root-to-leaf stack; no sibling pointers)
 - Many named trees per database: create, open, rename, drop, list
 - Crash recovery: CRC-framed manifest, A/B metadata, allocator rebuild
@@ -159,9 +161,15 @@ A commit (1) publishes the new root by CAS, visible to in-process readers at onc
 (2) `fdatasync`s the new node pages; (3) writes metadata to the A/B slot not written last,
 unless a newer commit on the tree already wrote its own; (4) `fdatasync`s again. A crash before step 4 completes leaves either the
 previous commit or, if the metadata reached disk intact, the new one. A failed `fdatasync`
-is not retried; the database fails stop (see *API*). If the metadata write
-is torn, that slot fails its CRC and the tree cannot be opened (by design, see
-[ROADMAP.md](ROADMAP.md#known-limitations)); other trees are unaffected.
+is not retried; the database fails stop (see *API*).
+
+Concurrent commits share their syncs: at most one `fdatasync` runs at a time, and the
+commits that arrive while it runs share the next one, so syncs per second are bounded by
+the disk rather than by the number of writers. Each commit still returns only after a sync
+that started after its own writes. A failed sync fails every commit it covered.
+
+If the metadata write is torn, that slot fails its CRC and the tree cannot be opened (by
+design, see [ROADMAP.md](ROADMAP.md#known-limitations)); other trees are unaffected.
 
 Allocator state is not written on commit; it is restored on open (below).
 
@@ -212,7 +220,7 @@ src/
   keyfmt.rs, keyfmt/  # on-page key formats (raw)
   layout.rs           # PAGE_SIZE
 examples/             # bytes_api, typed_api, concurrent_web_store, example
-benches/              # insert, contention, epoch, metrics (Criterion)
+benches/              # insert, contention, epoch, metrics, durable_writers (Criterion)
 ```
 
 Layers, bottom to top: page → storage → bplustree → database → api.
