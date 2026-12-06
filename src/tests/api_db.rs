@@ -2224,7 +2224,7 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
 /// The handles must stay `Send` (and `Db`/`Tree` `Sync`): async code holds a
 /// `RangeIter` across `.await` in `tokio::spawn`, which requires a `Send`
 /// future. Fails to compile if a change (e.g. a thread-bound epoch guard)
-/// breaks it. Part of the public API; see ROADMAP, *Reader-slot redesign*.
+/// breaks it. Part of the public API; see ARCHITECTURE, *Epoch-based reclamation*.
 #[test]
 fn handles_are_send_and_sync() {
     use crate::api::{RangeIter, Tree, WriteTxn};

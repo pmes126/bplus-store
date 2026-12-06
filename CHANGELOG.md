@@ -19,7 +19,8 @@ path to a stable 1.0.0.
 - **`Send`/`Sync` guarantee.** `Db`, `Tree`, `RangeIter`, and `WriteTxn` are
   `Send` (`Db` and `Tree` also `Sync`), pinned by a compile-time test; a test
   streams a scan across `.await` on a multi-thread tokio runtime while another
-  task commits. The planned lock-free reader registry keeps guards `Send`.
+  task commits. The lock-free reader registry (see *Changed*) keeps guards
+  `Send`.
 
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
@@ -36,6 +37,16 @@ path to a stable 1.0.0.
   - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
 - Checksum offsets are derived with `offset_of!` and pinned by compile-time
   assertions.
+- **Lock-free reader pins.** The reader registry, a mutex every read took
+  twice, is now an array of cache-padded slots, one per live guard: a pin is a
+  CAS and a fence, an unpin a store, and no shared reference count is touched.
+  Concurrent `get`s: −22% time at 2 threads, about −50% at 4 and 8
+  (`bench_epoch`). Nested pins take their own slot, so re-entrancy needs no
+  per-thread depth, and a guard can be dropped on any thread. At most 262,144
+  pins can be alive at once. Commits and `drop_tree` retire their replaced
+  pages in one batch (one lock, not one per page), and a commit runs one
+  reclaim pass, after retiring, instead of two. The tree lends its epoch
+  manager instead of cloning an `Arc` per call.
 - **`Tree::len()` and `Tree::is_empty()` return `Result` (breaking API)**, and
   `len()` is now O(n): it counts the entries of the latest committed version by
   walking the tree, instead of reading a stored count. The metadata `size`

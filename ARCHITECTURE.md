@@ -29,8 +29,8 @@ small except for full scans with poor locality.
 | RocksDB | non-blocking (MVCC + LSM) | pread/pwrite, mmap | mixed | yes |
 | **bplus_store** | **non-blocking (COW + epochs)** | **pread/pwrite** | **application** | **no** |
 
-"Non-blocking" means readers never wait for writers. Registering a reader currently takes
-a short mutex (see *Epoch-based reclamation*).
+"Non-blocking" means readers never wait for writers. Pinning a reader is lock-free (see
+*Epoch-based reclamation*).
 
 Platform: Unix only (`flock`, `pread`/`pwrite` via `FileExt`).
 
@@ -299,7 +299,7 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 2. Replay staged writes on COW copies from that word's root; unpin.
 3. CAS the committed word (SeqCst), expecting the word loaded in step 1.
    ├─ success: fdatasync node pages → write metadata if newest (ordering guard) → fdatasync
-   │           → advance epoch → reclaim pages no reader can see
+   │           → advance epoch → retire replaced pages → one pass reclaims pages no reader can see
    │           (any failure here: CommitError::NotDurable, see Fail-stop)
    └─ failure: retire speculative pages at epoch 0 → CommitError::RebaseRequired;
                WriteTransaction retries from the new root (MAX_COMMIT_RETRIES = 10)
@@ -404,16 +404,32 @@ next commit: no reader pinned
 - After each commit, and once more at close, pages retired at or before the oldest pinned
   epoch (the current epoch when no reader is pinned) are freed and evicted from the cache.
 
-Registry: `Mutex<HashMap<ThreadId, ReaderEntry>>`, where an entry is the thread's first
-pinned epoch and a pin depth. The epoch load and registration happen under the same lock,
-so a reclaimer either sees the reader or the reader sees the newer epoch.
+Registry: a lock-free array of reader slots, one per live guard, each an `AtomicU64` on its
+own 128-byte line pair holding the pinned epoch or 0 (free). It grows by chunks of 64 slots,
+never freed while the database is open, up to 262,144 guards alive at once.
+
+- **Pin:** load the global epoch, claim a free slot with one CAS (starting at a per-thread
+  hint, usually the slot the thread used last, so threads settle on distinct lines), then a
+  `SeqCst` fence before the caller reads the root.
+- **Unpin:** store 0 in the guard's slot, from whichever thread drops it. Guards borrow the
+  epoch manager and name a slot, not a thread, so they and `RangeIter` are `Send`; no shared
+  reference count is touched per pin.
+- **Reclaim:** load the global epoch, `SeqCst` fence, then take the minimum over the pinned
+  slots (the global epoch if none).
+
+Why a reader never reaches a freed page: either the scan sees the reader's slot, and nothing
+at or after its epoch is freed (anything retired before it was replaced by a commit the
+reader's root load already sees); or the scan misses it, so the reader's fence follows the
+reclaimer's and its root load sees every commit counted in the global epoch the reclaimer
+read. That is why the reclaimer reads the global epoch before its fence and scan, not after.
+The full argument is in `storage/epoch.rs`.
 
 Pins are re-entrant. The registry is shared by all trees of a database, so a `get` or `put`
-on any tree inside a `RangeIter` loop on the same thread is a nested pin. It increments
-the depth and keeps the older epoch, which protects the outer snapshot and everything newer
-the nested operation reads. The entry is removed when the last guard drops; a guard records
-its thread id, so it can be dropped on another thread. Every pin and unpin still takes the
-mutex (the lock-free slot design is in ROADMAP).
+on any tree inside a `RangeIter` loop is a nested pin. It takes a second slot; the outer
+slot keeps its older epoch, so the minimum still protects the outer snapshot and everything
+newer the nested operation reads. This is LMDB's `MDB_NOTLS` model (a reader slot per read
+transaction) rather than crossbeam-epoch's (a slot per thread with a thread-local depth,
+which makes its guards `!Send`).
 
 A long-lived reader delays reclamation of everything retired after it pinned.
 

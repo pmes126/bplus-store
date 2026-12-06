@@ -145,16 +145,13 @@ impl WriteTransaction {
                 Err(e) => return Err(TreeError::Commit(e)),
             }
             if res.is_ok() {
-                // Register reclaimed (old) pages for deferred freeing at the
-                // current epoch, then run a second reclamation pass so they
-                // can be freed immediately (instead of waiting for the next
-                // commit).  This eliminates the one-commit reclamation lag
-                // that causes space amplification to grow during sequential
-                // writes.
-                let epoch = tree.epoch_mgr().current();
-                for id in reclaimed_nodes_local.drain(..) {
-                    tree.epoch_mgr().add_reclaim_candidate(epoch, id);
-                }
+                // Retire the replaced pages at the current epoch (try_commit advanced
+                // it after publishing), then run the commit's one reclaim pass. It
+                // comes after the retire, so these pages are freed now, not at the
+                // next commit, if no reader is pinned.
+                let epoch_mgr = tree.epoch_mgr();
+                epoch_mgr
+                    .add_reclaim_candidates(epoch_mgr.current(), reclaimed_nodes_local.drain(..));
                 tree.reclaim_deferred()?;
                 self.changes.clear();
                 return Ok(TxnStatus::Committed);
@@ -163,9 +160,8 @@ impl WriteTransaction {
                 // These pages were never published so no reader can reference them since global
                 // epoch starts at 1;
                 // epoch 0 ensures they are freed on the next reclamation pass.
-                for id in staged_nodes.drain(..) {
-                    tree.epoch_mgr().add_reclaim_candidate(0, id);
-                }
+                tree.epoch_mgr()
+                    .add_reclaim_candidates(0, staged_nodes.drain(..));
             }
         }
         Ok(TxnStatus::Aborted)
@@ -269,13 +265,14 @@ mod tests {
         assert_eq!(m.txn_id, 2);
     }
 
+    /// `try_commit` advances the epoch but frees nothing: the caller retires
+    /// the replaced pages and runs the one reclaim pass (`WriteTransaction`).
     #[test]
-    fn gc_runs_after_success() {
+    fn try_commit_advances_and_leaves_reclaim_to_the_caller() {
         let storage = TestStorage::new();
         let h = test_tree::<TestStorage>(storage, 128);
-        // Epoch will be advance after commit
-        h.tree.get_epoch_mgr().set_oldest_active(1);
         h.tree.get_epoch_mgr().set_reclaim_list(1, vec![10, 11, 12]);
+        let before = h.tree.get_epoch_mgr().current();
 
         let base = BaseVersion {
             base_word: h.tree.base_word(),
@@ -290,7 +287,17 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(h.storage.freed_pages(), vec![10, 11, 12]);
+        assert!(
+            h.storage.freed_pages().is_empty(),
+            "try_commit frees nothing"
+        );
+        let epoch_mgr = h.tree.get_epoch_mgr();
+        assert!(epoch_mgr.current() > before, "the epoch advanced");
+        assert_eq!(
+            epoch_mgr.reclaim(epoch_mgr.oldest_active()),
+            vec![10, 11, 12],
+            "the caller's pass can free them"
+        );
     }
 
     #[test]
