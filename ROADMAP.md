@@ -57,7 +57,6 @@ releases will not break.
   without delaying any page beyond the batch's own durability step. Safe
   because every CAS in the batch precedes the advance. Today each commit
   advances once.
-
 - [ ] **Fail-stop on more fatal errors.** A failed commit fsync poisons the
   database. Not yet: corruption found at runtime (needs per-page checksums to tell
   it from a bug), and failed fsyncs of the manifest (`create_tree`, `rename_tree`,
