@@ -187,7 +187,8 @@ Allocator state is not written on commit; it is restored on open (below).
 
 `Db::open`:
 
-1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C).
+1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C,
+   page size 4096).
 2. Replays the manifest into the catalog.
 3. Reads each tree's root and height from its newer A/B metadata slot.
 4. Restores the page allocator:
@@ -296,7 +297,8 @@ ideas not yet scheduled:
 - Bulk-load path (sorted input, leaves filled left to right, internal nodes built bottom-up).
 - Overflow pages for large values.
 - Fuzz testing of operation sequences against tree invariants.
-- Runtime page size (the superblock already records it).
+- Page size chosen when a database is created (the superblock records it, and open
+  already refuses a size other than 4096).
 - Deferred value compaction in leaves (today it runs on every delete).
 
 ---

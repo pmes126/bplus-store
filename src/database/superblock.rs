@@ -1,5 +1,6 @@
 //! Superblock and freelist snapshot helpers for the page store.
 
+use crate::layout::PAGE_SIZE;
 use std::io::{self, Write};
 use std::path::Path;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
@@ -163,7 +164,8 @@ impl Superblock {
         self
     }
 
-    /// Validates the magic number, version, and CRC-32C of this superblock.
+    /// Validates the magic number, version, CRC-32C, and page size of this
+    /// superblock.
     pub fn validate(&self) -> Result<(), std::io::Error> {
         if self.magic != SUPERBLOCK_MAGIC {
             return Err(io::Error::new(
@@ -184,6 +186,18 @@ impl Superblock {
                 format!(
                     "Superblock CRC mismatch: stored {:#010x}, computed {:#010x}",
                     self.crc32c, expected
+                ),
+            ));
+        }
+        // After the CRC check, so a damaged field reports as corruption. Pages
+        // are read with this build's size; a database made with another size
+        // would be misread page by page.
+        if self.page_size != PAGE_SIZE as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "database page size is {} bytes; this build supports {PAGE_SIZE}",
+                    self.page_size
                 ),
             ));
         }

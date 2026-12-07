@@ -45,6 +45,8 @@ path to a stable 1.0.0.
     leaf and internal pages, reserved for per-page checksums (written as 0, not
     verified yet). Leaf pages hold 4 bytes less, internal pages 6.
   - The manifest's `CreateTree` record no longer carries key limits.
+  - Open checks the superblock's recorded page size (written before, never
+    read) and refuses a database whose size differs from this build's 4096.
 - Checksum offsets are derived with `offset_of!` and pinned by compile-time
   assertions.
 - **Lock-free reader pins.** The reader registry, a mutex every read took

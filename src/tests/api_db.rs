@@ -958,6 +958,48 @@ fn list_trees_reflects_rename_and_drop() {
 // format_version
 // ---------------------------------------------------------------------------
 
+/// A database whose superblock records another page size is refused on open
+/// (its pages would be misread), with a valid CRC so the size check itself
+/// is what rejects it; restoring the size makes it open again.
+#[test]
+fn open_rejects_a_different_page_size() {
+    use crate::database::superblock::Superblock;
+    use std::os::unix::fs::FileExt;
+    use zerocopy::AsBytes;
+
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, u64>("t", 64)
+            .unwrap()
+            .put(&1, &1)
+            .unwrap();
+    }
+    let rewrite_page_size = |page_size: u64| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("data.db"))
+            .unwrap();
+        let mut buf = [0u8; std::mem::size_of::<Superblock>()];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        let mut sb = *Superblock::from_bytes(&buf).unwrap();
+        sb.page_size = page_size;
+        file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    };
+
+    rewrite_page_size(8192);
+    let err = Db::open(dir.path()).err().expect("page size mismatch");
+    assert!(err.to_string().contains("page size is 8192"), "{err}");
+
+    rewrite_page_size(4096);
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(
+        db.tree::<u64, u64>("t", 64).unwrap().get(&1).unwrap(),
+        Some(1)
+    );
+}
+
 #[test]
 fn format_version_returns_superblock_version() {
     use crate::database::superblock::SUPERBLOCK_VERSION;

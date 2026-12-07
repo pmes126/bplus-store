@@ -83,8 +83,10 @@ compile-time assertions.
  └──────┴──────┴──────────┴──────────┴──────────┴──────────┴──────┴─────┘
 ```
 
-The CRC covers bytes 0..40. Magic, version, and CRC are checked on every open; any
-mismatch fails the open. `next_pid` and `fl_head` are written as 0 and unused (allocator
+The CRC covers bytes 0..40. Magic, version, CRC, and page size are checked on every open;
+any mismatch fails the open. The page size is checked after the CRC, so a damaged field
+reports as corruption; a valid superblock with a size other than this build's 4096 is
+refused, since its pages would be misread. `next_pid` and `fl_head` are written as 0 and unused (allocator
 state is rebuilt on open, see *Recovery*).
 
 ### Manifest log
