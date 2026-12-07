@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod superblock;
 
 use crate::bplustree::NodeView;
+use crate::bplustree::tree::MIN_ORDER;
 use crate::bplustree::tree::{BPlusTree, SharedBPlusTree};
 use crate::database::catalog::{Catalog, TreeMeta};
 use crate::database::gate::WriteGate;
@@ -61,6 +62,8 @@ pub enum DatabaseError {
     Corruption(String),
     #[error("database poisoned: {0}")]
     Poisoned(String),
+    #[error("invalid tree order {order}: must be at least {min}")]
+    InvalidOrder { order: u64, min: u64 },
 }
 
 /// Page 0 is reserved for the superblock.
@@ -127,6 +130,12 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         order: u64,
     ) -> Result<TreeMeta, DatabaseError> {
         self.check_poisoned()?;
+        if order < MIN_ORDER {
+            return Err(DatabaseError::InvalidOrder {
+                order,
+                min: MIN_ORDER,
+            });
+        }
         let id = self.alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.

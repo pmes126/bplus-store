@@ -200,6 +200,82 @@ fn long_keys_split_full_internal_pages() {
     }
 }
 
+/// Keys up to `MAX_KEY_LEN` work even when every key is that long (internal
+/// nodes then hold three keys, the fewest that can split); one byte more is
+/// rejected before anything is written, from `put` and from a transaction.
+#[test]
+fn keys_up_to_max_key_len_split_and_longer_keys_are_rejected() {
+    use crate::api::{ApiError, MAX_KEY_LEN};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<Vec<u8>, u64>("t", 64).unwrap();
+    let key = |len: usize, i: u64| {
+        let mut k = vec![b'k'; len - 8];
+        k.extend_from_slice(&i.to_be_bytes());
+        k
+    };
+
+    let mut txn = tree.txn();
+    for i in 0..500u64 {
+        txn.insert(&key(MAX_KEY_LEN, i), &i);
+    }
+    txn.commit().unwrap();
+    assert_eq!(tree.len().unwrap(), 500);
+    for i in (0..500u64).step_by(37) {
+        assert_eq!(tree.get(&key(MAX_KEY_LEN, i)).unwrap(), Some(i));
+    }
+
+    let too_long = key(MAX_KEY_LEN + 1, 0);
+    let err = tree.put(&too_long, &0).unwrap_err();
+    assert!(
+        matches!(err, ApiError::KeyTooLarge { len, max } if len == MAX_KEY_LEN + 1 && max == MAX_KEY_LEN),
+        "put: {err:?}"
+    );
+    let mut txn = tree.txn();
+    txn.insert(&key(8, 1_000), &1_000);
+    txn.insert(&too_long, &0);
+    let err = txn.commit().unwrap_err();
+    assert!(matches!(err, ApiError::KeyTooLarge { .. }), "txn: {err:?}");
+    assert_eq!(
+        tree.len().unwrap(),
+        500,
+        "a rejected transaction writes nothing"
+    );
+}
+
+/// Orders below `MIN_ORDER` are rejected without creating the tree; the
+/// minimum itself works.
+#[test]
+fn create_tree_rejects_orders_below_min_order() {
+    use crate::api::{ApiError, MIN_ORDER};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    for order in 0..MIN_ORDER {
+        let err = db
+            .create_tree::<u64, u64>(&format!("o{order}"), order)
+            .err()
+            .expect("order below the minimum");
+        assert!(
+            matches!(err, ApiError::InvalidOrder { order: o, min } if o == order && min == MIN_ORDER),
+            "order {order}: {err:?}"
+        );
+    }
+    assert!(db.list_trees().is_empty(), "no tree is created");
+
+    let tree = db.create_tree::<u64, u64>("min", MIN_ORDER).unwrap();
+    let mut txn = tree.txn();
+    for i in 0..500u64 {
+        txn.insert(&i, &i);
+    }
+    txn.commit().unwrap();
+    assert_eq!(tree.len().unwrap(), 500);
+    for i in 0..500u64 {
+        assert_eq!(tree.get(&i).unwrap(), Some(i));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------

@@ -72,6 +72,9 @@ pub enum TreeError {
     /// [`CommitError::NotDurable`].
     #[error(transparent)]
     Commit(#[from] CommitError),
+    /// The key is longer than [`MAX_KEY_LEN`].
+    #[error("key too large: {key_len} bytes exceeds max {max_len} bytes")]
+    KeyTooLarge { key_len: usize, max_len: usize },
     /// The key-value pair is too large to fit in a single page.
     #[error(
         "entry too large: key ({key_len} bytes) + value ({val_len} bytes) exceeds max {max_len} bytes"
@@ -99,6 +102,30 @@ const LEAF_PER_ENTRY_OVERHEAD: usize = std::mem::size_of::<u16>() + crate::page:
 ///
 ///   `max_entry_payload = LEAF_BUFFER_SIZE / 2 - LEAF_PER_ENTRY_OVERHEAD`
 pub const MAX_ENTRY_PAYLOAD: usize = crate::page::leaf::BUFFER_SIZE / 2 - LEAF_PER_ENTRY_OVERHEAD;
+
+/// Fewest separator keys an internal node must hold to split: the middle one
+/// moves up and each half keeps at least one. Also the smallest valid order
+/// ([`MIN_ORDER`]).
+const MIN_SEPARATORS: usize = 3;
+
+/// Smallest tree order `create_tree` accepts: a node splits when it holds
+/// more than `order - 1` keys, which must leave [`MIN_SEPARATORS`] to split.
+pub const MIN_ORDER: u64 = MIN_SEPARATORS as u64;
+
+/// Longest key the tree accepts, derived from the internal page layout:
+/// [`MIN_SEPARATORS`] keys of this length, each with its `u16` length prefix,
+/// plus one more child pointer than keys, fill an internal page. Longer keys
+/// would leave a full internal node with too few keys to split. 1,348 bytes
+/// with 4 KB pages. (Leaves allow key + value up to [`MAX_ENTRY_PAYLOAD`].)
+///
+/// At this length internal nodes hold only three keys, so the tree is deep;
+/// short keys give a much higher fanout.
+pub const MAX_KEY_LEN: usize = (crate::page::internal::BUFFER_SIZE
+    - (MIN_SEPARATORS + 1) * crate::page::internal::CHILD_ID_SIZE)
+    / MIN_SEPARATORS
+    - std::mem::size_of::<u16>();
+const _: () = assert!(MAX_KEY_LEN == 1348);
+const _: () = assert!(MAX_KEY_LEN <= MAX_ENTRY_PAYLOAD);
 
 /// Errors that can occur when committing a transaction.
 #[derive(Debug, Error)]
@@ -669,6 +696,12 @@ where
         let val_bytes = value.as_ref();
 
         // Reject entries that can never fit — no amount of splitting helps.
+        if key_bytes.len() > MAX_KEY_LEN {
+            return Err(TreeError::KeyTooLarge {
+                key_len: key_bytes.len(),
+                max_len: MAX_KEY_LEN,
+            });
+        }
         let payload = key_bytes.len() + val_bytes.len();
         if payload > MAX_ENTRY_PAYLOAD {
             return Err(TreeError::EntryTooLarge {

@@ -22,6 +22,12 @@ path to a stable 1.0.0.
   task commits. The lock-free reader registry (see *Changed*) keeps guards
   `Send`.
 
+- **Key length limit and minimum order.** `put` and transactions reject keys
+  longer than `MAX_KEY_LEN` (1348 bytes, derived from the internal page
+  layout: three keys must fit for a split) with `ApiError::KeyTooLarge`, and
+  `create_tree` rejects orders below `MIN_ORDER` (3) with
+  `ApiError::InvalidOrder`. Both constants are exported from `api`.
+
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
@@ -77,6 +83,13 @@ path to a stable 1.0.0.
   (`EntryTooLarge`).
 
 ### Fixed
+- **Keys of 1349–2036 bytes broke the tree's inserts.** They passed the
+  entry-size check, but an internal page holds only two of them, too few to
+  split: after a few inserts every `put` of such keys failed with "Index out of
+  bounds". They are now rejected up front (`MAX_KEY_LEN`).
+- **Orders below 3 did not work.** Order 0 panicked on subtraction overflow
+  (`max_keys = order - 1`); orders 1 and 2 failed on the first split. They are
+  now rejected by `create_tree`.
 - **A write with long keys could panic when an internal page filled up.**
   The page's capacity check counted two child pointers too few and compared
   against the page size rather than the buffer after the header, so an insert

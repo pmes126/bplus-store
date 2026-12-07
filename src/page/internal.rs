@@ -50,7 +50,7 @@ pub struct Header {
     checksum: u32,
 }
 
-const CHILD_ID_SIZE: usize = core::mem::size_of::<NodeId>();
+pub(crate) const CHILD_ID_SIZE: usize = core::mem::size_of::<NodeId>();
 
 /// Whether a key block ending at `keys_end` followed by `children` child
 /// pointers fits in the page buffer (offsets are relative to `buf`, which

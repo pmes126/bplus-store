@@ -378,7 +378,7 @@ fn large_values_trigger_physical_split_before_max_keys() {
 
     // Each value is ~1000 bytes. With 8-byte keys, each entry takes
     // roughly 1014 bytes (8 key + 2 len prefix + 4 slot + 1000 value).
-    // A 4088-byte buffer fits ~4 such entries before PageFull.
+    // A 4084-byte buffer fits ~4 such entries before PageFull.
     let val_size = 1000;
     let num_entries = 20; // well beyond what a single page can hold
 
@@ -548,7 +548,7 @@ fn overwrite_on_nearly_full_page_triggers_split() {
     let tree = make_tree(&dir, 64).expect("create tree");
 
     // Each entry: 8-byte key + 2 key-len prefix + 4 slot + 500 value = 514 bytes.
-    // 7 entries ≈ 3598 bytes out of 4088 buffer → ~490 bytes free.
+    // 7 entries ≈ 3598 bytes out of 4084 buffer → ~490 bytes free.
     let medium = 500;
     let mut root = tree.get_root_id();
     for i in 0u64..7 {

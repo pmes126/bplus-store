@@ -234,8 +234,10 @@ Layers, bottom to top: page → storage → bplustree → database → api.
 - **No sibling pointers**: under COW a copied leaf gets a new page ID, which would
   invalidate its neighbour's pointer. Range scans use a parent stack instead.
 - **Physical fullness**: large entries can fill a page before the tree order is reached, so
-  splits are driven by bytes. Entries are capped at 2038 bytes (`MAX_ENTRY_PAYLOAD`) so two
-  always fit in a page.
+  splits are driven by bytes. Entries are capped at 2036 bytes (`MAX_ENTRY_PAYLOAD`) so two
+  always fit in a leaf, and keys at 1348 bytes (`MAX_KEY_LEN`) so a full internal node
+  holds the three keys a split needs. Orders below 3 (`MIN_ORDER`) are rejected for the
+  same reason.
 
 ### When to use it
 
@@ -268,7 +270,10 @@ storage, LMDB or redb.
 ## Gotchas
 
 - Key codecs must preserve order, or range scans return wrong results.
-- Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
+- Keys over 1348 bytes are rejected with `ApiError::KeyTooLarge`, and entries (key + value)
+  over 2036 bytes with `ApiError::Tree` (`TreeError::EntryTooLarge`). Near the key limit an
+  internal node holds only three keys, so the tree gets deep: keep keys short.
+- `create_tree` rejects orders below 3 with `ApiError::InvalidOrder`.
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
 - `len()` is not stored: it walks the tree, reading every node once. Avoid calling it in
