@@ -174,6 +174,32 @@ fn len_and_is_empty() {
     assert!(!tree.is_empty().unwrap());
 }
 
+/// Long keys fill internal pages by bytes before they reach the order's key
+/// count. A full internal page must report `PageFull` (and split), not panic:
+/// its capacity check once undercounted the child pointers and compared
+/// against the page size instead of the buffer after the header.
+#[test]
+fn long_keys_split_full_internal_pages() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    for len in (64..=480).step_by(16) {
+        let tree = db
+            .create_tree::<String, u64>(&format!("k{len}"), 64)
+            .unwrap();
+        let key = |i: u64| format!("{i:0>len$}");
+        let mut txn = tree.txn();
+        for i in 0..1_500u64 {
+            txn.insert(&key(i), &i);
+        }
+        txn.commit()
+            .unwrap_or_else(|e| panic!("key length {len}: {e}"));
+        assert_eq!(tree.len().unwrap(), 1_500, "key length {len}");
+        for i in (0..1_500u64).step_by(97) {
+            assert_eq!(tree.get(&key(i)).unwrap(), Some(i), "key length {len}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------

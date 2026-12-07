@@ -77,6 +77,13 @@ path to a stable 1.0.0.
   (`EntryTooLarge`).
 
 ### Fixed
+- **A write with long keys could panic when an internal page filled up.**
+  The page's capacity check counted two child pointers too few and compared
+  against the page size rather than the buffer after the header, so an insert
+  that should have split the page overran it (reproduced with 200-byte
+  `String` keys at order 64). The check now counts every child pointer after
+  the change and uses the buffer size; a full page returns `PageFull` and
+  splits.
 - **`len()` drifted under concurrent writers on one tree**, and kept the
   wrong count across reopens. A commit took its base count from the last
   metadata write, which can lag behind the root it builds on, so racing commits
