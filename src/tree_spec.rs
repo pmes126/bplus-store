@@ -1,11 +1,10 @@
-//! What identifies a tree and specifies its keys: the tree id, the key
-//! encoding, and the key length limits. Shared by every layer.
+//! What identifies a tree and specifies its keys: the tree id and the key
+//! encoding. Shared by every layer.
 //!
 //! They live here, below every other module, so that lower layers (storage
 //! format, catalog, manifest, tree engine) do not depend on the public `api`
-//! module. Several are part of the on-disk format: `KeyEncodingId` and
-//! `KeyLimits` are written to the manifest. The `api` module re-exports them
-//! for users.
+//! module. `KeyEncodingId` is part of the on-disk format (written to the
+//! manifest). The `api` module re-exports them for users.
 
 use std::{fmt, str::FromStr};
 
@@ -62,12 +61,3 @@ impl TryFrom<u64> for KeyEncodingId {
 
 /// Stable numeric identifier for a logical B+ tree within the database.
 pub type TreeId = u64;
-
-/// Inclusive lower and upper bounds on key byte lengths for a tree.
-#[derive(Clone, Copy, Debug)]
-pub struct KeyLimits {
-    /// Minimum key length in bytes.
-    pub min_len: u32,
-    /// Maximum key length in bytes.
-    pub max_len: u32,
-}

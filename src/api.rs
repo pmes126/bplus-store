@@ -14,7 +14,7 @@ pub mod db;
 pub use crate::codec::kv::{KeyCodec, ValueCodec};
 pub use db::{Db, RangeIter, Tree, WriteTxn};
 
-pub use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
+pub use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use thiserror::Error;
 

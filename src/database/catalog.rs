@@ -77,7 +77,6 @@ impl Catalog {
                 id,
                 name,
                 key_encoding,
-                key_limits,
                 key_format,
                 encoding_version,
                 meta_a,
@@ -104,7 +103,6 @@ impl Catalog {
                         last_seq: *seq,
                     },
                 );
-                let _key_limits = key_limits; // TODO: store and enforce key limits.
                 self.next_seq = self.next_seq.max(seq + 1);
             }
             RenameTree { seq, id, new_name } => {

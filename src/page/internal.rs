@@ -44,11 +44,17 @@ pub struct Header {
     keyfmt_id: u8,
     key_count: u16,
     key_block_len: u16,
+    /// Keeps `checksum` at the same offset as in the leaf header.
+    reserved: u16,
+    /// Reserved for a page checksum; written as 0, not verified yet.
+    checksum: u32,
 }
 
 const CHILD_ID_SIZE: usize = core::mem::size_of::<NodeId>();
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<Header>();
 pub(crate) const BUFFER_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
+const _: () = assert!(std::mem::offset_of!(Header, checksum) == crate::page::PAGE_CHECKSUM_OFFSET);
+const _: () = assert!(HEADER_SIZE == 12);
 
 // Borrowed/mutable view over a leaf page buffer.
 #[repr(C)]
@@ -66,6 +72,8 @@ impl InternalPage {
                 keyfmt_id: keyfmt_id.id(),
                 key_count: 0u16,
                 key_block_len: 0u16,
+                reserved: 0,
+                checksum: 0,
             },
             buf: [0u8; BUFFER_SIZE],
         }
@@ -710,6 +718,7 @@ impl fmt::Debug for InternalPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn test_internal_page() {
         let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));

@@ -31,7 +31,7 @@ use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::MetadataManager;
 use crate::storage::paged_node_storage::PagedNodeStorage;
 use crate::storage::{NodeStorage, PageStorage};
-use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
+use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -125,7 +125,6 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         enc: KeyEncodingId,
         key_format: KeyFormat,
         order: u64,
-        limits: Option<KeyLimits>,
     ) -> Result<TreeMeta, DatabaseError> {
         self.check_poisoned()?;
         let id = self.alloc_tree_id(name);
@@ -172,7 +171,6 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             key_format,
             key_encoding: enc,
             encoding_version: 1,
-            key_limits: limits,
             meta_a,
             meta_b,
             order,

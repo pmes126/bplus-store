@@ -7,6 +7,14 @@ pub use leaf::LeafPage;
 pub const LEAF_NODE_TAG: u8 = 1;
 pub const INTERNAL_NODE_TAG: u8 = 0;
 
+/// Byte offset of the page checksum field, the same in leaf and internal
+/// headers so it can be found without knowing the node kind.
+///
+/// Reserved for per-page checksums (ROADMAP, *After 1.0*): written as 0 and
+/// not verified yet. Pinned by compile-time assertions in `leaf` and
+/// `internal`.
+pub(crate) const PAGE_CHECKSUM_OFFSET: usize = 8;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

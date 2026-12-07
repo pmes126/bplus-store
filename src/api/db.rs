@@ -61,7 +61,7 @@ impl Db {
         let key_format = KeyFormat::Raw(RawFormat);
         let tree_meta = self
             .database
-            .create_tree(name, K::ENCODING, key_format, order, None)?;
+            .create_tree(name, K::ENCODING, key_format, order)?;
         let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,

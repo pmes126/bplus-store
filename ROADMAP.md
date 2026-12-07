@@ -32,8 +32,6 @@ releases will not break.
   grows to 4,096 chunks of 64, and a pin beyond that panics. The array never
   shrinks while the database is open (8 KB per 64 slots).
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
-- **`KeyLimits` is not enforced.** It is written to the manifest's `CreateTree`
-  record but discarded when the catalog replays it (`database/catalog.rs`).
 - **No format migration.** A different `SUPERBLOCK_VERSION` is rejected on open.
 - **Commits on one hot tree can exhaust their retries.** Writers to the same
   tree that collide retry up to 10 times, then return `ApiError::TxnAborted`.
@@ -46,24 +44,11 @@ releases will not break.
 
 ## Path to 1.0
 
-- [ ] **Commit-level batching** (follow-up to the group flush, see ARCHITECTURE
-  *Group flush*). `flush` already shares one `fdatasync` among concurrent callers.
-  Batching whole commits would go further: write the newest metadata record per
-  tree once per batch instead of once per commit, and make the batch the
-  natural epoch: one `advance` after the batch's CASes, every commit in it
-  retiring its replaced pages at that epoch, and one reclaim pass per batch.
-  That groups commits into epochs (fewer advances, each of which invalidates
-  the `global_epoch` line every reader reads, and fewer deferred-page groups)
-  without delaying any page beyond the batch's own durability step. Safe
-  because every CAS in the batch precedes the advance. Today each commit
-  advances once.
-- [ ] **Fail-stop on more fatal errors.** A failed commit fsync poisons the
-  database. Not yet: corruption found at runtime (needs per-page checksums to tell
-  it from a bug), and failed fsyncs of the manifest (`create_tree`, `rename_tree`,
-  `drop_tree`), whose next fsync is no more trustworthy.
-- [ ] **Per-page checksums**, verified by `PagedNodeStorage` on read. Node pages
-  are currently unchecked; only the superblock, metadata, manifest records, and
-  freelist snapshot carry CRCs.
+In order; the format freeze comes last.
+
+- [ ] **Fail-stop on failed manifest fsyncs** (`create_tree`, `rename_tree`,
+  `drop_tree`): poison the database as a failed commit fsync does, since the
+  next fsync is no more trustworthy.
 - [ ] **Failpoints inside the commit path**, between the node-page flush, the
   metadata write, and the final flush. The only existing failpoint
   (`tree::commit::try_commit_failure`) fires before anything is written.
@@ -73,7 +58,7 @@ releases will not break.
   `pinned_readers_never_reach_a_freed_page` catches a reclaimer that misses
   slots, but not the two orderings the proof rests on (the fence after a pin;
   the global epoch read before the reclaimer's scan): their windows are too
-  narrow to hit by chance.
+  narrow to hit by chance. Independent of the items above.
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`
   (consider `#[non_exhaustive]`), and the `KeyCodec`/`ValueCodec` error type.
   Their `Send`/`Sync` bounds are part of the API and already pinned by
@@ -86,7 +71,28 @@ releases will not break.
 
 ## After 1.0
 
-Each phase depends on the previous one.
+### Any 1.x release (no format change)
+
+- [ ] **Per-page checksums**, written into the reserved header field and
+  verified by `PagedNodeStorage` on read. Pages written before then carry 0, so
+  verification needs a marker (e.g. a superblock flag) saying from when pages
+  are checksummed.
+- [ ] **Fail-stop on corruption found at runtime**: once pages are checksummed,
+  a checksum mismatch poisons the database (without checksums it cannot be told
+  apart from a bug).
+- [ ] **Commit-level batching** (follow-up to the group flush, see ARCHITECTURE
+  *Group flush*). `flush` already shares one `fdatasync` among concurrent callers.
+  Batching whole commits would go further: write the newest metadata record per
+  tree once per batch instead of once per commit, and make the batch the
+  natural epoch: one `advance` after the batch's CASes, every commit in it
+  retiring its replaced pages at that epoch, and one reclaim pass per batch.
+  That groups commits into epochs (fewer advances, each of which invalidates
+  the `global_epoch` line every reader reads, and fewer deferred-page groups)
+  without delaying any page beyond the batch's own durability step. Safe
+  because every CAS in the batch precedes the advance. Today each commit
+  advances once.
+
+The phases below depend on each other in order.
 
 ### Phase 1: database primitives
 

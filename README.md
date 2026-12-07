@@ -211,7 +211,7 @@ Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 ```
 src/
   api.rs, api/        # Db, Tree<K,V>, WriteTxn, RangeIter, ApiError
-  tree_spec.rs        # TreeId, KeyEncodingId, KeyLimits (shared by all layers)
+  tree_spec.rs        # TreeId, KeyEncodingId (shared by all layers)
   codec.rs, codec/    # KeyCodec/ValueCodec, bincode node codec
   database.rs, database/  # Database, recovery, catalog, manifest, metadata, superblock, gate
   bplustree/          # search, insert, delete, CAS commit, WriteTransaction, iterator

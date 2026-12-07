@@ -35,6 +35,10 @@ path to a stable 1.0.0.
   - Magic numbers are stored so the files begin with `SUPR` and `FLS1`
     (previously `RPUS` and `FSL1`).
   - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
+  - Node page headers are 12 bytes, with a `checksum u32` at byte 8 in both
+    leaf and internal pages, reserved for per-page checksums (written as 0, not
+    verified yet). Leaf pages hold 4 bytes less, internal pages 6.
+  - The manifest's `CreateTree` record no longer carries key limits.
 - Checksum offsets are derived with `offset_of!` and pinned by compile-time
   assertions.
 - **Lock-free reader pins.** The reader registry, a mutex every read took
@@ -63,9 +67,14 @@ path to a stable 1.0.0.
   `len()` is now O(n): it counts the entries of the latest committed version by
   walking the tree, instead of reading a stored count. The metadata `size`
   field is reserved and written as 0.
-- `TreeId`, `KeyEncodingId`, and `KeyLimits` moved to an internal `tree_spec`
+- `TreeId` and `KeyEncodingId` moved to an internal `tree_spec`
   module so lower layers no longer import from `api`. Public paths are
   unchanged.
+
+### Removed
+- **`KeyLimits` (breaking API).** It was written to the manifest but never
+  enforced, and no public API accepted it; oversized entries are still rejected
+  (`EntryTooLarge`).
 
 ### Fixed
 - **`len()` drifted under concurrent writers on one tree**, and kept the

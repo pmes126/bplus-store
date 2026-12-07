@@ -49,7 +49,7 @@ storage      PageStorage, NodeStorage, FilePageStorage,             src/storage.
 page         LeafPage, InternalPage (slotted layouts)               src/page/
 keyfmt       KeyBlockFormat, RawFormat                              src/keyfmt/
 codec        KeyCodec/ValueCodec (API), node codecs                 src/codec/
-tree_spec    TreeId, KeyEncodingId, KeyLimits                       src/tree_spec.rs
+tree_spec    TreeId, KeyEncodingId                                  src/tree_spec.rs
 ```
 
 Intended order, bottom to top: page → storage → bplustree → database → api. In practice
@@ -98,7 +98,7 @@ state is rebuilt on open, see *Recovery*).
 
 | Tag | Record | Payload |
 |-----|--------|---------|
-| 1 | `CreateTree` | id, name, metadata slot pages, key encoding, key format, encoding version, key limits, order, initial root/height/size |
+| 1 | `CreateTree` | id, name, metadata slot pages, key encoding, key format, encoding version, order, initial root/height/size |
 | 2 | `DeleteTree` | id |
 | 3 | `RenameTree` | id, new name |
 
@@ -183,12 +183,13 @@ All pages are `PAGE_SIZE = 4096` bytes.
 ```
  ┌────────┬───────────┬──────────┬──────┬─────────────────────┐
  │ header │ key block │ slot dir │ free │ ← value arena       │
- │  8 B   │           │          │      │                     │
+ │  12 B  │           │          │      │                     │
  └────────┴───────────┴──────────┴──────┴─────────────────────┘
- 0        8       keys_end   slots_end values_hi           4096
+ 0        12      keys_end   slots_end values_hi           4096
 ```
 
-- Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | values_hi u16`.
+- Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | values_hi u16 |
+  checksum u32`.
 - Key block: `[u16 klen | key]...`, packed from the front.
 - Slot directory: one `(val_off u16, val_len u16)` per entry.
 - Value arena: grows down from the end. An update appends the new value and repoints the
@@ -200,11 +201,16 @@ All pages are `PAGE_SIZE = 4096` bytes.
 ```
  ┌────────┬───────────┬────────────────────────┬──────┐
  │ header │ key block │ children (n+1) × u64   │ free │
- │  6 B   │           │                        │      │
+ │  12 B  │           │                        │      │
  └────────┴───────────┴────────────────────────┴──────┘
 ```
 
-Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16`.
+Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | reserved u16 |
+checksum u32`.
+
+`checksum` sits at byte 8 in both node kinds (`PAGE_CHECKSUM_OFFSET`, pinned by
+compile-time assertions), so a verifier can find it without knowing the kind. It is
+reserved for per-page checksums: written as 0 and not verified yet (ROADMAP).
 
 ### Why slotted pages
 

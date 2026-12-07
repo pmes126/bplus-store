@@ -1638,13 +1638,7 @@ fn failed_flush_after_publish_is_reported_and_frees_no_live_page() {
     let dir = TempDir::new().unwrap();
     let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
     let meta = db
-        .create_tree(
-            "t",
-            KeyEncodingId::RawBytes,
-            KeyFormat::Raw(RawFormat),
-            64,
-            None,
-        )
+        .create_tree("t", KeyEncodingId::RawBytes, KeyFormat::Raw(RawFormat), 64)
         .unwrap();
     let tree = db.open_tree(&meta).unwrap().tree;
     for i in 0..100u64 {
@@ -1824,13 +1818,7 @@ fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
     {
         let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
         let meta = db
-            .create_tree(
-                "t",
-                KeyEncodingId::RawBytes,
-                KeyFormat::Raw(RawFormat),
-                64,
-                None,
-            )
+            .create_tree("t", KeyEncodingId::RawBytes, KeyFormat::Raw(RawFormat), 64)
             .unwrap();
         let tree = db.open_tree(&meta).unwrap().tree;
         let put = |key: &[u8]| {
