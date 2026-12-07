@@ -57,9 +57,13 @@ pub struct Header {
     key_count: u16,
     key_block_len: u16,
     values_hi: u16,
+    /// Reserved for a page checksum; written as 0, not verified yet.
+    checksum: u32,
 }
 
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<Header>();
+const _: () = assert!(std::mem::offset_of!(Header, checksum) == crate::page::PAGE_CHECKSUM_OFFSET);
+const _: () = assert!(HEADER_SIZE == 12);
 pub(crate) const BUFFER_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
 
 // Borrowed/mutable view over a leaf page buffer.
@@ -79,6 +83,7 @@ impl LeafPage {
                 key_count: 0u16,
                 key_block_len: 0u16,
                 values_hi: BUFFER_SIZE as u16, // the hi address within buf where values start
+                checksum: 0,
             },
             buf: [0u8; PAGE_SIZE - HEADER_SIZE],
         }
@@ -897,6 +902,7 @@ impl fmt::Debug for LeafPage {
 mod tests {
     use super::*;
     use crate::keyfmt::raw::RawFormat;
+    use crate::page::PAGE_CHECKSUM_OFFSET;
 
     fn make_page() -> LeafPage {
         LeafPage::new(KeyFormat::Raw(RawFormat))
@@ -1009,6 +1015,22 @@ mod tests {
         let (ke0, ve0) = page.get_kv_at(0, &mut scratch).unwrap();
         assert_eq!(ke0, b"apple");
         assert_eq!(ve0, b"red");
+    }
+
+    /// The reserved checksum field stays 0 while the page fills up: no page
+    /// operation writes into the header bytes a future verifier will own.
+    #[test]
+    fn reserved_checksum_stays_zero() {
+        let checksum =
+            |p: &LeafPage| p.as_bytes()[PAGE_CHECKSUM_OFFSET..PAGE_CHECKSUM_OFFSET + 4].to_vec();
+        let mut page = make_page();
+        assert_eq!(checksum(&page), [0; 4]);
+        let mut i = 0u32;
+        while page.insert_encoded(&i.to_be_bytes(), &[0xFF; 32]).is_ok() {
+            i += 1;
+        }
+        assert!(i > 50, "page should hold many entries before filling");
+        assert_eq!(checksum(&page), [0; 4]);
     }
 
     #[test]

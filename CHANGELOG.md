@@ -22,6 +22,12 @@ path to a stable 1.0.0.
   task commits. The lock-free reader registry (see *Changed*) keeps guards
   `Send`.
 
+- **Key length limit and minimum order.** `put` and transactions reject keys
+  longer than `MAX_KEY_LEN` (1348 bytes, derived from the internal page
+  layout: three keys must fit for a split) with `ApiError::KeyTooLarge`, and
+  `create_tree` rejects orders below `MIN_ORDER` (3) with
+  `ApiError::InvalidOrder`. Both constants are exported from `api`.
+
 ### Changed
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
@@ -35,6 +41,12 @@ path to a stable 1.0.0.
   - Magic numbers are stored so the files begin with `SUPR` and `FLS1`
     (previously `RPUS` and `FSL1`).
   - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
+  - Node page headers are 12 bytes, with a `checksum u32` at byte 8 in both
+    leaf and internal pages, reserved for per-page checksums (written as 0, not
+    verified yet). Leaf pages hold 4 bytes less, internal pages 6.
+  - The manifest's `CreateTree` record no longer carries key limits.
+  - Open checks the superblock's recorded page size (written before, never
+    read) and refuses a database whose size differs from this build's 4096.
 - Checksum offsets are derived with `offset_of!` and pinned by compile-time
   assertions.
 - **Lock-free reader pins.** The reader registry, a mutex every read took
@@ -63,11 +75,30 @@ path to a stable 1.0.0.
   `len()` is now O(n): it counts the entries of the latest committed version by
   walking the tree, instead of reading a stored count. The metadata `size`
   field is reserved and written as 0.
-- `TreeId`, `KeyEncodingId`, and `KeyLimits` moved to an internal `tree_spec`
+- `TreeId` and `KeyEncodingId` moved to an internal `tree_spec`
   module so lower layers no longer import from `api`. Public paths are
   unchanged.
 
+### Removed
+- **`KeyLimits` (breaking API).** It was written to the manifest but never
+  enforced, and no public API accepted it; oversized entries are still rejected
+  (`EntryTooLarge`).
+
 ### Fixed
+- **Keys of 1349–2036 bytes broke the tree's inserts.** They passed the
+  entry-size check, but an internal page holds only two of them, too few to
+  split: after a few inserts every `put` of such keys failed with "Index out of
+  bounds". They are now rejected up front (`MAX_KEY_LEN`).
+- **Orders below 3 did not work.** Order 0 panicked on subtraction overflow
+  (`max_keys = order - 1`); orders 1 and 2 failed on the first split. They are
+  now rejected by `create_tree`.
+- **A write with long keys could panic when an internal page filled up.**
+  The page's capacity check counted two child pointers too few and compared
+  against the page size rather than the buffer after the header, so an insert
+  that should have split the page overran it (reproduced with 200-byte
+  `String` keys at order 64). The check now counts every child pointer after
+  the change and uses the buffer size; a full page returns `PageFull` and
+  splits.
 - **`len()` drifted under concurrent writers on one tree**, and kept the
   wrong count across reopens. A commit took its base count from the last
   metadata write, which can lag behind the root it builds on, so racing commits

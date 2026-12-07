@@ -187,7 +187,8 @@ Allocator state is not written on commit; it is restored on open (below).
 
 `Db::open`:
 
-1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C).
+1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C,
+   page size 4096).
 2. Replays the manifest into the catalog.
 3. Reads each tree's root and height from its newer A/B metadata slot.
 4. Restores the page allocator:
@@ -211,7 +212,7 @@ Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 ```
 src/
   api.rs, api/        # Db, Tree<K,V>, WriteTxn, RangeIter, ApiError
-  tree_spec.rs        # TreeId, KeyEncodingId, KeyLimits (shared by all layers)
+  tree_spec.rs        # TreeId, KeyEncodingId (shared by all layers)
   codec.rs, codec/    # KeyCodec/ValueCodec, bincode node codec
   database.rs, database/  # Database, recovery, catalog, manifest, metadata, superblock, gate
   bplustree/          # search, insert, delete, CAS commit, WriteTransaction, iterator
@@ -234,8 +235,10 @@ Layers, bottom to top: page → storage → bplustree → database → api.
 - **No sibling pointers**: under COW a copied leaf gets a new page ID, which would
   invalidate its neighbour's pointer. Range scans use a parent stack instead.
 - **Physical fullness**: large entries can fill a page before the tree order is reached, so
-  splits are driven by bytes. Entries are capped at 2038 bytes (`MAX_ENTRY_PAYLOAD`) so two
-  always fit in a page.
+  splits are driven by bytes. Entries are capped at 2036 bytes (`MAX_ENTRY_PAYLOAD`) so two
+  always fit in a leaf, and keys at 1348 bytes (`MAX_KEY_LEN`) so a full internal node
+  holds the three keys a split needs. Orders below 3 (`MIN_ORDER`) are rejected for the
+  same reason.
 
 ### When to use it
 
@@ -268,7 +271,10 @@ storage, LMDB or redb.
 ## Gotchas
 
 - Key codecs must preserve order, or range scans return wrong results.
-- Entries over 2038 bytes are rejected (`ApiError::Tree`, from `TreeError::EntryTooLarge`).
+- Keys over 1348 bytes are rejected with `ApiError::KeyTooLarge`, and entries (key + value)
+  over 2036 bytes with `ApiError::Tree` (`TreeError::EntryTooLarge`). Near the key limit an
+  internal node holds only three keys, so the tree gets deep: keep keys short.
+- `create_tree` rejects orders below 3 with `ApiError::InvalidOrder`.
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
 - `len()` is not stored: it walks the tree, reading every node once. Avoid calling it in
@@ -291,7 +297,8 @@ ideas not yet scheduled:
 - Bulk-load path (sorted input, leaves filled left to right, internal nodes built bottom-up).
 - Overflow pages for large values.
 - Fuzz testing of operation sequences against tree invariants.
-- Runtime page size (the superblock already records it).
+- Page size chosen when a database is created (the superblock records it, and open
+  already refuses a size other than 4096).
 - Deferred value compaction in leaves (today it runs on every delete).
 
 ---

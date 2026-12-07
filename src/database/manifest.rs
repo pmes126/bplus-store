@@ -4,7 +4,7 @@ pub mod reader;
 pub mod writer;
 
 use crate::keyfmt::KeyFormat;
-use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
+use crate::tree_spec::{KeyEncodingId, TreeId};
 use std::io::{self, Read, Write};
 
 pub(crate) const TAG_CREATE_TREE: u8 = 1;
@@ -32,8 +32,6 @@ pub enum ManifestRec {
         key_format: KeyFormat,
         /// On-page encoding version.
         encoding_version: u16,
-        /// Optional key length constraints.
-        key_limits: Option<KeyLimits>,
         /// B+ tree order (branching factor).
         order: u64,
         /// Initial root node page ID.
@@ -74,7 +72,6 @@ impl ManifestRec {
                 key_encoding,
                 key_format,
                 encoding_version,
-                key_limits,
                 order,
                 root_id,
                 height,
@@ -95,13 +92,6 @@ impl ManifestRec {
                 payload.extend_from_slice(&root_id.to_le_bytes());
                 payload.extend_from_slice(&height.to_le_bytes());
                 payload.extend_from_slice(&size.to_le_bytes());
-                if let Some(limits) = key_limits {
-                    payload.push(1); // 1 = has limits
-                    payload.extend_from_slice(&limits.min_len.to_le_bytes());
-                    payload.extend_from_slice(&limits.max_len.to_le_bytes());
-                } else {
-                    payload.push(0); // 0 = no limits
-                }
 
                 write_len_prefixed_payload(&mut w, &payload)
             }
@@ -150,18 +140,6 @@ impl ManifestRec {
                 let root_id = read_u64(&mut cur)?;
                 let height = read_u64(&mut cur)?;
                 let size = read_u64(&mut cur)?;
-                let has_limits = {
-                    let mut b = [0u8; 1];
-                    cur.read_exact(&mut b)?;
-                    b[0] != 0
-                };
-                let key_limits = if has_limits {
-                    let min_len = read_u64(&mut cur)? as u32;
-                    let max_len = read_u64(&mut cur)? as u32;
-                    Some(KeyLimits { min_len, max_len })
-                } else {
-                    None
-                };
                 let key_format = KeyFormat::from_id(key_format_id as u8).ok_or(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unknown key format id: {}", key_format_id),
@@ -176,7 +154,6 @@ impl ManifestRec {
                     key_encoding,
                     key_format,
                     encoding_version,
-                    key_limits,
                     order,
                     root_id,
                     height,

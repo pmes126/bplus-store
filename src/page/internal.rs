@@ -8,7 +8,7 @@
 //!
 //! Invariants:
 //! - keys_end <= children_start
-//! - children_end <= PAGE_SIZE
+//! - children_end <= BUFFER_SIZE (offsets are relative to the buffer after the header)
 //! - key_count == number of slots
 
 use crate::bplustree::node::NodeId;
@@ -44,11 +44,25 @@ pub struct Header {
     keyfmt_id: u8,
     key_count: u16,
     key_block_len: u16,
+    /// Keeps `checksum` at the same offset as in the leaf header.
+    reserved: u16,
+    /// Reserved for a page checksum; written as 0, not verified yet.
+    checksum: u32,
 }
 
-const CHILD_ID_SIZE: usize = core::mem::size_of::<NodeId>();
+pub(crate) const CHILD_ID_SIZE: usize = core::mem::size_of::<NodeId>();
+
+/// Whether a key block ending at `keys_end` followed by `children` child
+/// pointers fits in the page buffer (offsets are relative to `buf`, which
+/// excludes the header).
+#[inline]
+const fn fits(keys_end: usize, children: usize) -> bool {
+    keys_end + children * CHILD_ID_SIZE <= BUFFER_SIZE
+}
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<Header>();
 pub(crate) const BUFFER_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
+const _: () = assert!(std::mem::offset_of!(Header, checksum) == crate::page::PAGE_CHECKSUM_OFFSET);
+const _: () = assert!(HEADER_SIZE == 12);
 
 // Borrowed/mutable view over a leaf page buffer.
 #[repr(C)]
@@ -66,6 +80,8 @@ impl InternalPage {
                 keyfmt_id: keyfmt_id.id(),
                 key_count: 0u16,
                 key_block_len: 0u16,
+                reserved: 0,
+                checksum: 0,
             },
             buf: [0u8; BUFFER_SIZE],
         }
@@ -216,18 +232,9 @@ impl InternalPage {
             .insert_plan(self.key_block(), idx, key, &mut scratch);
         let delta_k = repl.len() as isize - (range.end - range.start) as isize;
 
-        // Capacity checks
-        let keys_end_old = self.keys_end();
-        let keys_end_new = (keys_end_old as isize + delta_k) as usize;
-        let children_end_new = keys_end_new + (self.key_count() as usize) * CHILD_ID_SIZE;
-        if children_end_new > PAGE_SIZE {
-            return Err(PageError::PageFull {});
-        }
-
-        let new_keys_end = (self.keys_end() as isize + delta_k) as usize;
-        let new_children_len = (self.key_count() as usize) * CHILD_ID_SIZE;
-        let new_used = new_keys_end + new_children_len;
-        if new_used > PAGE_SIZE {
+        // Capacity: the new key block plus every child pointer after the change (one more key and one more child).
+        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
+        if !fits(keys_end_new, self.key_count() as usize + 2) {
             return Err(PageError::PageFull {});
         }
 
@@ -276,18 +283,9 @@ impl InternalPage {
             .insert_plan(self.key_block(), idx, key, &mut scratch);
         let delta_k = repl.len() as isize - (range.end - range.start) as isize;
 
-        // Capacity checks
-        let keys_end_old = self.keys_end();
-        let keys_end_new = (keys_end_old as isize + delta_k) as usize;
-        let children_end_new = keys_end_new + (self.key_count() as usize) * CHILD_ID_SIZE;
-        if children_end_new > PAGE_SIZE {
-            return Err(PageError::PageFull {});
-        }
-
-        let new_keys_end = (self.keys_end() as isize + delta_k) as usize;
-        let new_children_len = (self.key_count() as usize) * CHILD_ID_SIZE;
-        let new_used = new_keys_end + new_children_len;
-        if new_used > PAGE_SIZE {
+        // Capacity: the new key block plus every child pointer after the change (one more key; its child slot is part of the layout).
+        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
+        if !fits(keys_end_new, self.key_count() as usize + 2) {
             return Err(PageError::PageFull {});
         }
 
@@ -393,17 +391,9 @@ impl InternalPage {
             .replace_plan(kb, idx, key_bytes, &mut scratch); // same idea as insert_plan
         let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
 
-        // CAPACITY
+        // Capacity: the new key block plus every child pointer after the change (same key and child counts).
         let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
-        let children_end_new = keys_end_new + (self.key_count() as usize) * CHILD_ID_SIZE;
-        if children_end_new > PAGE_SIZE {
-            return Err(PageError::PageFull {});
-        }
-
-        let new_keys_end = (self.keys_end() as isize + delta_k) as usize;
-        let new_children_len = (self.key_count() as usize) * CHILD_ID_SIZE;
-        let new_used = new_keys_end + new_children_len;
-        if new_used > PAGE_SIZE {
+        if !fits(keys_end_new, self.key_count() as usize + 1) {
             return Err(PageError::PageFull {});
         }
 
@@ -494,7 +484,7 @@ impl InternalPage {
     /// Read the child pointer at index `idx` (0..=key_count).
     pub fn read_child_at(&self, idx: usize) -> Result<u64, PageError> {
         let offset = self.children_base() + idx * CHILD_ID_SIZE;
-        if offset + CHILD_ID_SIZE > PAGE_SIZE {
+        if offset + CHILD_ID_SIZE > BUFFER_SIZE {
             return Err(PageError::IndexOutOfBounds {});
         }
         Ok(read_u64_le(&self.buf[offset..offset + CHILD_ID_SIZE]))
@@ -504,7 +494,7 @@ impl InternalPage {
     #[inline]
     pub fn write_child_at(&mut self, idx: usize, child: u64) -> Result<(), PageError> {
         let offset = self.children_base() + idx * CHILD_ID_SIZE;
-        if offset + CHILD_ID_SIZE > PAGE_SIZE {
+        if offset + CHILD_ID_SIZE > BUFFER_SIZE {
             return Err(PageError::IndexOutOfBounds {});
         }
         write_u64_le(&mut self.buf, offset, child);
@@ -563,7 +553,7 @@ impl InternalPage {
         let end = self.children_end();
         if delta_k > 0 {
             let dk = delta_k as usize;
-            if end + dk > PAGE_SIZE {
+            if end + dk > BUFFER_SIZE {
                 return Err(PageError::PageFull {});
             }
             self.buf.copy_within(base..end, base + dk);
@@ -710,6 +700,52 @@ impl fmt::Debug for InternalPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reserved checksum field stays 0 while the page fills up.
+    #[test]
+    fn reserved_checksum_stays_zero() {
+        let checksum = |p: &InternalPage| {
+            p.as_bytes()[crate::page::PAGE_CHECKSUM_OFFSET..crate::page::PAGE_CHECKSUM_OFFSET + 4]
+                .to_vec()
+        };
+        let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+        assert_eq!(checksum(&page), [0; 4]);
+        let mut i = 0u64;
+        while page.insert_encoded(&i.to_be_bytes(), i + 1).is_ok() {
+            i += 1;
+        }
+        assert!(i > 50, "page should hold many entries before filling");
+        assert_eq!(checksum(&page), [0; 4]);
+    }
+
+    /// Filling a page with long keys ends in `PageFull`, never a panic, and
+    /// every key and child written before that stays readable.
+    #[test]
+    fn filling_with_long_keys_returns_page_full() {
+        for len in [8usize, 100, 200, 333, 600] {
+            let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+            let key = |i: u64| {
+                let mut k = vec![0xAB; len];
+                k.extend_from_slice(&i.to_be_bytes());
+                k
+            };
+            let mut n = 0u64;
+            let err = loop {
+                match page.insert_encoded(&key(n), n + 1) {
+                    Ok(()) => n += 1,
+                    Err(e) => break e,
+                }
+            };
+            assert!(matches!(err, PageError::PageFull {}), "len {len}: {err:?}");
+            assert!(page.used_bytes() <= BUFFER_SIZE, "len {len}");
+            let scratch = &mut ScratchBuf::new();
+            for i in 0..n {
+                assert_eq!(page.get_key_at(i as usize, scratch).unwrap(), key(i));
+                assert_eq!(page.read_child_at(i as usize + 1).unwrap(), i + 1);
+            }
+        }
+    }
+
     #[test]
     fn test_internal_page() {
         let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));

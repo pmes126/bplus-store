@@ -174,6 +174,108 @@ fn len_and_is_empty() {
     assert!(!tree.is_empty().unwrap());
 }
 
+/// Long keys fill internal pages by bytes before they reach the order's key
+/// count. A full internal page must report `PageFull` (and split), not panic:
+/// its capacity check once undercounted the child pointers and compared
+/// against the page size instead of the buffer after the header.
+#[test]
+fn long_keys_split_full_internal_pages() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    for len in (64..=480).step_by(16) {
+        let tree = db
+            .create_tree::<String, u64>(&format!("k{len}"), 64)
+            .unwrap();
+        let key = |i: u64| format!("{i:0>len$}");
+        let mut txn = tree.txn();
+        for i in 0..1_500u64 {
+            txn.insert(&key(i), &i);
+        }
+        txn.commit()
+            .unwrap_or_else(|e| panic!("key length {len}: {e}"));
+        assert_eq!(tree.len().unwrap(), 1_500, "key length {len}");
+        for i in (0..1_500u64).step_by(97) {
+            assert_eq!(tree.get(&key(i)).unwrap(), Some(i), "key length {len}");
+        }
+    }
+}
+
+/// Keys up to `MAX_KEY_LEN` work even when every key is that long (internal
+/// nodes then hold three keys, the fewest that can split); one byte more is
+/// rejected before anything is written, from `put` and from a transaction.
+#[test]
+fn keys_up_to_max_key_len_split_and_longer_keys_are_rejected() {
+    use crate::api::{ApiError, MAX_KEY_LEN};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<Vec<u8>, u64>("t", 64).unwrap();
+    let key = |len: usize, i: u64| {
+        let mut k = vec![b'k'; len - 8];
+        k.extend_from_slice(&i.to_be_bytes());
+        k
+    };
+
+    let mut txn = tree.txn();
+    for i in 0..500u64 {
+        txn.insert(&key(MAX_KEY_LEN, i), &i);
+    }
+    txn.commit().unwrap();
+    assert_eq!(tree.len().unwrap(), 500);
+    for i in (0..500u64).step_by(37) {
+        assert_eq!(tree.get(&key(MAX_KEY_LEN, i)).unwrap(), Some(i));
+    }
+
+    let too_long = key(MAX_KEY_LEN + 1, 0);
+    let err = tree.put(&too_long, &0).unwrap_err();
+    assert!(
+        matches!(err, ApiError::KeyTooLarge { len, max } if len == MAX_KEY_LEN + 1 && max == MAX_KEY_LEN),
+        "put: {err:?}"
+    );
+    let mut txn = tree.txn();
+    txn.insert(&key(8, 1_000), &1_000);
+    txn.insert(&too_long, &0);
+    let err = txn.commit().unwrap_err();
+    assert!(matches!(err, ApiError::KeyTooLarge { .. }), "txn: {err:?}");
+    assert_eq!(
+        tree.len().unwrap(),
+        500,
+        "a rejected transaction writes nothing"
+    );
+}
+
+/// Orders below `MIN_ORDER` are rejected without creating the tree; the
+/// minimum itself works.
+#[test]
+fn create_tree_rejects_orders_below_min_order() {
+    use crate::api::{ApiError, MIN_ORDER};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    for order in 0..MIN_ORDER {
+        let err = db
+            .create_tree::<u64, u64>(&format!("o{order}"), order)
+            .err()
+            .expect("order below the minimum");
+        assert!(
+            matches!(err, ApiError::InvalidOrder { order: o, min } if o == order && min == MIN_ORDER),
+            "order {order}: {err:?}"
+        );
+    }
+    assert!(db.list_trees().is_empty(), "no tree is created");
+
+    let tree = db.create_tree::<u64, u64>("min", MIN_ORDER).unwrap();
+    let mut txn = tree.txn();
+    for i in 0..500u64 {
+        txn.insert(&i, &i);
+    }
+    txn.commit().unwrap();
+    assert_eq!(tree.len().unwrap(), 500);
+    for i in 0..500u64 {
+        assert_eq!(tree.get(&i).unwrap(), Some(i));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
@@ -855,6 +957,48 @@ fn list_trees_reflects_rename_and_drop() {
 // ---------------------------------------------------------------------------
 // format_version
 // ---------------------------------------------------------------------------
+
+/// A database whose superblock records another page size is refused on open
+/// (its pages would be misread), with a valid CRC so the size check itself
+/// is what rejects it; restoring the size makes it open again.
+#[test]
+fn open_rejects_a_different_page_size() {
+    use crate::database::superblock::Superblock;
+    use std::os::unix::fs::FileExt;
+    use zerocopy::AsBytes;
+
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, u64>("t", 64)
+            .unwrap()
+            .put(&1, &1)
+            .unwrap();
+    }
+    let rewrite_page_size = |page_size: u64| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("data.db"))
+            .unwrap();
+        let mut buf = [0u8; std::mem::size_of::<Superblock>()];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        let mut sb = *Superblock::from_bytes(&buf).unwrap();
+        sb.page_size = page_size;
+        file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    };
+
+    rewrite_page_size(8192);
+    let err = Db::open(dir.path()).err().expect("page size mismatch");
+    assert!(err.to_string().contains("page size is 8192"), "{err}");
+
+    rewrite_page_size(4096);
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(
+        db.tree::<u64, u64>("t", 64).unwrap().get(&1).unwrap(),
+        Some(1)
+    );
+}
 
 #[test]
 fn format_version_returns_superblock_version() {
@@ -1638,13 +1782,7 @@ fn failed_flush_after_publish_is_reported_and_frees_no_live_page() {
     let dir = TempDir::new().unwrap();
     let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
     let meta = db
-        .create_tree(
-            "t",
-            KeyEncodingId::RawBytes,
-            KeyFormat::Raw(RawFormat),
-            64,
-            None,
-        )
+        .create_tree("t", KeyEncodingId::RawBytes, KeyFormat::Raw(RawFormat), 64)
         .unwrap();
     let tree = db.open_tree(&meta).unwrap().tree;
     for i in 0..100u64 {
@@ -1824,13 +1962,7 @@ fn a_stalled_commit_does_not_overwrite_a_newer_commits_metadata() {
     {
         let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
         let meta = db
-            .create_tree(
-                "t",
-                KeyEncodingId::RawBytes,
-                KeyFormat::Raw(RawFormat),
-                64,
-                None,
-            )
+            .create_tree("t", KeyEncodingId::RawBytes, KeyFormat::Raw(RawFormat), 64)
             .unwrap();
         let tree = db.open_tree(&meta).unwrap().tree;
         let put = |key: &[u8]| {

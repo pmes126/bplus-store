@@ -14,7 +14,8 @@ pub mod db;
 pub use crate::codec::kv::{KeyCodec, ValueCodec};
 pub use db::{Db, RangeIter, Tree, WriteTxn};
 
-pub use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
+pub use crate::bplustree::tree::{MAX_KEY_LEN, MIN_ORDER};
+pub use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use thiserror::Error;
 
@@ -64,12 +65,33 @@ pub enum ApiError {
     /// the last durable state. Carries the original cause.
     #[error("database poisoned: {0}")]
     Poisoned(String),
+    /// The key is longer than the tree accepts
+    /// ([`MAX_KEY_LEN`](crate::api::MAX_KEY_LEN)); no write was made.
+    #[error("key too large: {len} bytes exceeds max {max} bytes")]
+    KeyTooLarge {
+        /// Length of the rejected key in bytes.
+        len: usize,
+        /// Longest key accepted.
+        max: usize,
+    },
+    /// `create_tree` was given an order below
+    /// [`MIN_ORDER`](crate::api::MIN_ORDER).
+    #[error("invalid tree order {order}: must be at least {min}")]
+    InvalidOrder {
+        /// The order requested.
+        order: u64,
+        /// Smallest order accepted.
+        min: u64,
+    },
 }
 
 impl From<crate::database::DatabaseError> for ApiError {
     fn from(e: crate::database::DatabaseError) -> Self {
         match e {
             crate::database::DatabaseError::Poisoned(cause) => ApiError::Poisoned(cause),
+            crate::database::DatabaseError::InvalidOrder { order, min } => {
+                ApiError::InvalidOrder { order, min }
+            }
             e => ApiError::Internal(e.to_string()),
         }
     }
@@ -77,7 +99,15 @@ impl From<crate::database::DatabaseError> for ApiError {
 
 impl From<crate::bplustree::tree::TreeError> for ApiError {
     fn from(e: crate::bplustree::tree::TreeError) -> Self {
-        ApiError::Tree(e.to_string())
+        match e {
+            crate::bplustree::tree::TreeError::KeyTooLarge { key_len, max_len } => {
+                ApiError::KeyTooLarge {
+                    len: key_len,
+                    max: max_len,
+                }
+            }
+            e => ApiError::Tree(e.to_string()),
+        }
     }
 }
 

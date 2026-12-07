@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod superblock;
 
 use crate::bplustree::NodeView;
+use crate::bplustree::tree::MIN_ORDER;
 use crate::bplustree::tree::{BPlusTree, SharedBPlusTree};
 use crate::database::catalog::{Catalog, TreeMeta};
 use crate::database::gate::WriteGate;
@@ -31,7 +32,7 @@ use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::MetadataManager;
 use crate::storage::paged_node_storage::PagedNodeStorage;
 use crate::storage::{NodeStorage, PageStorage};
-use crate::tree_spec::{KeyEncodingId, KeyLimits, TreeId};
+use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -61,6 +62,8 @@ pub enum DatabaseError {
     Corruption(String),
     #[error("database poisoned: {0}")]
     Poisoned(String),
+    #[error("invalid tree order {order}: must be at least {min}")]
+    InvalidOrder { order: u64, min: u64 },
 }
 
 /// Page 0 is reserved for the superblock.
@@ -125,9 +128,14 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         enc: KeyEncodingId,
         key_format: KeyFormat,
         order: u64,
-        limits: Option<KeyLimits>,
     ) -> Result<TreeMeta, DatabaseError> {
         self.check_poisoned()?;
+        if order < MIN_ORDER {
+            return Err(DatabaseError::InvalidOrder {
+                order,
+                min: MIN_ORDER,
+            });
+        }
         let id = self.alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.
@@ -172,7 +180,6 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             key_format,
             key_encoding: enc,
             encoding_version: 1,
-            key_limits: limits,
             meta_a,
             meta_b,
             order,

@@ -49,7 +49,7 @@ storage      PageStorage, NodeStorage, FilePageStorage,             src/storage.
 page         LeafPage, InternalPage (slotted layouts)               src/page/
 keyfmt       KeyBlockFormat, RawFormat                              src/keyfmt/
 codec        KeyCodec/ValueCodec (API), node codecs                 src/codec/
-tree_spec    TreeId, KeyEncodingId, KeyLimits                       src/tree_spec.rs
+tree_spec    TreeId, KeyEncodingId                                  src/tree_spec.rs
 ```
 
 Intended order, bottom to top: page → storage → bplustree → database → api. In practice
@@ -83,8 +83,10 @@ compile-time assertions.
  └──────┴──────┴──────────┴──────────┴──────────┴──────────┴──────┴─────┘
 ```
 
-The CRC covers bytes 0..40. Magic, version, and CRC are checked on every open; any
-mismatch fails the open. `next_pid` and `fl_head` are written as 0 and unused (allocator
+The CRC covers bytes 0..40. Magic, version, CRC, and page size are checked on every open;
+any mismatch fails the open. The page size is checked after the CRC, so a damaged field
+reports as corruption; a valid superblock with a size other than this build's 4096 is
+refused, since its pages would be misread. `next_pid` and `fl_head` are written as 0 and unused (allocator
 state is rebuilt on open, see *Recovery*).
 
 ### Manifest log
@@ -98,7 +100,7 @@ state is rebuilt on open, see *Recovery*).
 
 | Tag | Record | Payload |
 |-----|--------|---------|
-| 1 | `CreateTree` | id, name, metadata slot pages, key encoding, key format, encoding version, key limits, order, initial root/height/size |
+| 1 | `CreateTree` | id, name, metadata slot pages, key encoding, key format, encoding version, order, initial root/height/size |
 | 2 | `DeleteTree` | id |
 | 3 | `RenameTree` | id, new name |
 
@@ -183,12 +185,13 @@ All pages are `PAGE_SIZE = 4096` bytes.
 ```
  ┌────────┬───────────┬──────────┬──────┬─────────────────────┐
  │ header │ key block │ slot dir │ free │ ← value arena       │
- │  8 B   │           │          │      │                     │
+ │  12 B  │           │          │      │                     │
  └────────┴───────────┴──────────┴──────┴─────────────────────┘
- 0        8       keys_end   slots_end values_hi           4096
+ 0        12      keys_end   slots_end values_hi           4096
 ```
 
-- Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | values_hi u16`.
+- Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | values_hi u16 |
+  checksum u32`.
 - Key block: `[u16 klen | key]...`, packed from the front.
 - Slot directory: one `(val_off u16, val_len u16)` per entry.
 - Value arena: grows down from the end. An update appends the new value and repoints the
@@ -200,11 +203,16 @@ All pages are `PAGE_SIZE = 4096` bytes.
 ```
  ┌────────┬───────────┬────────────────────────┬──────┐
  │ header │ key block │ children (n+1) × u64   │ free │
- │  6 B   │           │                        │      │
+ │  12 B  │           │                        │      │
  └────────┴───────────┴────────────────────────┴──────┘
 ```
 
-Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16`.
+Header: `kind u8 | keyfmt_id u8 | key_count u16 | key_block_len u16 | reserved u16 |
+checksum u32`.
+
+`checksum` sits at byte 8 in both node kinds (`PAGE_CHECKSUM_OFFSET`, pinned by
+compile-time assertions), so a verifier can find it without knowing the kind. It is
+reserved for per-page checksums: written as 0 and not verified yet (ROADMAP).
 
 ### Why slotted pages
 
@@ -263,7 +271,8 @@ pinning and takes the root and height from it; a transaction holds no snapshot b
 `txn()` and `commit`, so its operations apply to the state committed at commit time.
 Per insert:
 
-1. Reject entries over `MAX_ENTRY_PAYLOAD` (2038 bytes; see below).
+1. Reject keys over `MAX_KEY_LEN` (1348 bytes) and entries over `MAX_ENTRY_PAYLOAD`
+   (2036 bytes); see below.
 2. Walk from the root to the leaf, recording `(page, child index)` per level.
 3. Insert or replace in the leaf. On `PageFull`, split and retry from the new root; if the
    leaf exceeds `max_keys`, split and propagate.
@@ -285,8 +294,16 @@ the order is reached.
 | merge would not fit (`can_merge_physically`) | skip merge |
 | neither borrow nor merge possible | keep the node underfull |
 
-`MAX_ENTRY_PAYLOAD = BUFFER_SIZE / 2 - per-entry overhead = 4088 / 2 - 6 = 2038` bytes, so
-two entries always fit and every split yields two non-empty halves.
+Two limits make every split possible, both derived from the page layout:
+
+- `MAX_ENTRY_PAYLOAD = leaf BUFFER_SIZE / 2 - per-entry overhead = 4084 / 2 - 6 = 2036`
+  bytes, so two entries always fit in a leaf and every split yields two non-empty halves.
+- `MAX_KEY_LEN = (internal BUFFER_SIZE - 4 × 8) / 3 - 2 = 1348` bytes, so a full internal
+  node holds at least three separators with their `u16` length prefixes and four child
+  pointers: a split moves the middle one up and keeps one on each side. Pinned by a
+  compile-time assertion.
+- For the same reason the order must be at least 3 (`MIN_ORDER`): a node splits when it
+  holds more than `order - 1` keys. `create_tree` rejects smaller orders.
 
 ---
 
