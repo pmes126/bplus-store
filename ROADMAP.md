@@ -46,19 +46,6 @@ releases will not break.
 
 In order; the format freeze comes last.
 
-- [ ] **Fail-stop on failed manifest fsyncs** (`create_tree`, `rename_tree`,
-  `drop_tree`): poison the database as a failed commit fsync does, since the
-  next fsync is no more trustworthy.
-- [ ] **Failpoints inside the commit path**, between the node-page flush, the
-  metadata write, and the final flush. The only existing failpoint
-  (`tree::commit::try_commit_failure`) fires before anything is written.
-- [ ] **Crash harness**: crash at every failpoint, reopen, and verify the last
-  committed state with no partial commits.
-- [ ] **Loom model of pin versus reclaim** (`storage/epoch.rs`). The stress test
-  `pinned_readers_never_reach_a_freed_page` catches a reclaimer that misses
-  slots, but not the two orderings the proof rests on (the fence after a pin;
-  the global epoch read before the reclaimer's scan): their windows are too
-  narrow to hit by chance. Independent of the items above.
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`
   (consider `#[non_exhaustive]`), and the `KeyCodec`/`ValueCodec` error type.
   Their `Send`/`Sync` bounds are part of the API and already pinned by
@@ -73,6 +60,16 @@ In order; the format freeze comes last.
 
 ### Any 1.x release (no format change)
 
+- [ ] **Failpoints inside the commit path**, between the node-page flush, the
+  metadata write, and the final flush. The only existing failpoint
+  (`tree::commit::try_commit_failure`) fires before anything is written.
+- [ ] **Crash harness**: crash at every failpoint, reopen, and verify the last
+  committed state with no partial commits.
+- [ ] **Loom model of pin versus reclaim** (`storage/epoch.rs`). The stress test
+  `pinned_readers_never_reach_a_freed_page` catches a reclaimer that misses
+  slots, but not the two orderings the proof rests on (the fence after a pin;
+  the global epoch read before the reclaimer's scan): their windows are too
+  narrow to hit by chance. Independent of the items above.
 - [ ] **Per-page checksums**, written into the reserved header field and
   verified by `PagedNodeStorage` on read. Pages written before then carry 0, so
   verification needs a marker (e.g. a superblock flag) saying from when pages

@@ -188,10 +188,12 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             size: 0,
         };
 
-        let mut w = self.manifest.lock().unwrap();
-        let seq = w.append(rec.clone())?;
-        w.fsync()?;
-        drop(w);
+        // Once the record is durable the tree exists after a crash, so its
+        // root and metadata pages must be on disk first.
+        self.meta_storage
+            .flush()
+            .map_err(|e| self.fail_stop(format!("flushing a new tree's pages: {e}")))?;
+        let seq = self.append_manifest(rec.clone())?;
 
         // Replay into catalog with the assigned sequence number.
         let mut committed = rec;
@@ -299,6 +301,24 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         for gate in gates {
             gate.close();
         }
+    }
+
+    /// Poisons the database with `cause` and returns the resulting error, which
+    /// carries the first cause (possibly another thread's).
+    fn fail_stop(&self, cause: String) -> DatabaseError {
+        self.poison(cause);
+        self.check_poisoned().unwrap_err()
+    }
+
+    /// Appends `rec` to the manifest and syncs it, returning its sequence
+    /// number. Any failure poisons the database: a failed write may leave a
+    /// partial record that stops replay before every later one, and after a failed
+    /// fsync a later fsync proves nothing.
+    fn append_manifest(&self, rec: ManifestRec) -> Result<u64, DatabaseError> {
+        let mut w = self.manifest.lock().unwrap();
+        let result = w.append(rec).and_then(|seq| w.fsync().map(|()| seq));
+        drop(w);
+        result.map_err(|e| self.fail_stop(format!("writing the manifest: {e}")))
     }
 
     /// Fails with [`DatabaseError::Poisoned`], carrying the first cause, if the
@@ -423,14 +443,11 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 return Err(DatabaseError::NotFound("tree not found".into()));
             }
         }
-        let mut w = self.manifest.lock().unwrap();
-        let seq = w.append(ManifestRec::RenameTree {
+        let seq = self.append_manifest(ManifestRec::RenameTree {
             seq: 0,
             id: *id,
             new_name: new_name.to_string(),
         })?;
-        w.fsync()?;
-        drop(w);
 
         let mut cat = self.catalog.write().unwrap();
         cat.replay_record(&ManifestRec::RenameTree {
@@ -489,10 +506,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             gate.close();
         }
 
-        let mut w = self.manifest.lock().unwrap();
-        let seq = w.append(ManifestRec::DeleteTree { seq: 0, id: *id })?;
-        w.fsync()?;
-        drop(w);
+        let seq = self.append_manifest(ManifestRec::DeleteTree { seq: 0, id: *id })?;
 
         {
             let mut open = self.open_trees.lock().unwrap();
@@ -555,6 +569,11 @@ impl Database<crate::storage::file_page_storage::FilePageStorage> {
     /// Makes every later data-file flush fail; for testing only.
     pub(crate) fn inject_flush_failure(&self) {
         self.meta_storage.inject_flush_failure();
+    }
+
+    /// Makes every later manifest fsync fail; for testing only.
+    pub(crate) fn inject_manifest_failure(&self) {
+        self.manifest.lock().unwrap().inject_fsync_failure();
     }
 }
 
@@ -688,6 +707,11 @@ where
     let (catalog, manifest) = if is_fresh {
         let cat = Catalog::new();
         let manifest = ManifestWriter::open(&manifest_path, 0)?;
+        // Make the superblock and both files' directory entries durable, or a
+        // crash could leave a database that no longer opens, or drop a
+        // manifest whose records were acknowledged.
+        storage.flush()?;
+        File::open(base)?.sync_all()?;
         (cat, manifest)
     } else {
         let mut reader = ManifestReader::open(&manifest_path)?;

@@ -12,6 +12,9 @@ pub struct ManifestWriter {
     file: File,
     /// Next sequence number to assign.
     pub seq: u64,
+    /// Makes every later `fsync` fail; for testing only.
+    #[cfg(any(test, feature = "testing"))]
+    fail_fsync: bool,
 }
 
 impl ManifestWriter {
@@ -26,6 +29,8 @@ impl ManifestWriter {
         Ok(Self {
             file: f,
             seq: start_seq,
+            #[cfg(any(test, feature = "testing"))]
+            fail_fsync: false,
         })
     }
 
@@ -51,7 +56,17 @@ impl ManifestWriter {
 
     /// Flushes and syncs the manifest file to durable storage.
     pub fn fsync(&self) -> io::Result<()> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.fail_fsync {
+            return Err(io::Error::other("injected manifest fsync failure"));
+        }
         self.file.sync_all()
+    }
+
+    /// Makes every later [`fsync`](Self::fsync) fail; for testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn inject_fsync_failure(&mut self) {
+        self.fail_fsync = true;
     }
 }
 

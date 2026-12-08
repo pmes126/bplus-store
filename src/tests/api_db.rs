@@ -1877,6 +1877,78 @@ fn failed_fsync_poisons_every_handle_and_reopen_recovers() {
     assert_eq!(a.get(&1000).unwrap().as_deref(), Some("v"));
 }
 
+/// A failed manifest fsync in `create_tree`, `rename_tree` or `drop_tree`
+/// poisons the database like a failed commit, and a reopen recovers. The
+/// operation itself may or may not survive: its record was written, and only
+/// the sync failed.
+#[test]
+fn failed_manifest_fsync_poisons_the_database() {
+    type Op = fn(&Db) -> Result<(), crate::api::ApiError>;
+    let ops: [(&str, Op); 3] = [
+        ("create", |db| {
+            db.create_tree::<u64, String>("c", 64).map(|_| ())
+        }),
+        ("rename", |db| db.rename_tree("b", "d")),
+        ("drop", |db| db.drop_tree("b")),
+    ];
+    let v = "v".to_string();
+    for (name, op) in ops {
+        let dir = TempDir::new().unwrap();
+        {
+            let db = Db::open(dir.path()).unwrap();
+            let a = db.create_tree::<u64, String>("a", 64).unwrap();
+            db.create_tree::<u64, String>("b", 64).unwrap();
+            for i in 0..100u64 {
+                a.put(&i, &v).unwrap();
+            }
+
+            db.inject_manifest_failure();
+            let err = op(&db).unwrap_err();
+            assert!(
+                matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("writing the manifest")),
+                "{name}: {err:?}"
+            );
+            assert!(is_poisoned(a.get(&1)), "{name}");
+            assert!(is_poisoned(a.put(&1000, &v)), "{name}");
+            assert!(is_poisoned(db.open_tree::<u64, String>("a")), "{name}");
+            drop(a);
+            assert!(is_poisoned(db.close()), "{name}");
+        }
+        assert!(!dir.path().join("freelist.snapshot").exists(), "{name}");
+
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.open_tree::<u64, String>("a").unwrap();
+        for i in 0..100u64 {
+            assert_eq!(a.get(&i).unwrap().as_deref(), Some("v"), "{name}: key {i}");
+        }
+        a.put(&1000, &v).unwrap();
+    }
+}
+
+/// `create_tree` flushes the new tree's pages before its manifest record makes
+/// the tree durable; a failed flush poisons the database.
+#[test]
+fn create_tree_flushes_its_pages_before_the_manifest_record() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, String>("a", 64).unwrap();
+        db.inject_flush_failure();
+        let err = db
+            .create_tree::<u64, String>("b", 64)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("flushing a new tree's pages")),
+            "{err:?}"
+        );
+        assert!(is_poisoned(db.close()));
+    }
+    // The record was never written.
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(db.list_trees(), vec!["a".to_string()]);
+}
+
 #[test]
 fn client_poison_stops_handles_on_other_threads() {
     let dir = TempDir::new().unwrap();

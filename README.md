@@ -130,7 +130,8 @@ affects the snapshot (a hint for the next open) and the lock. `db.close()` close
 and returns snapshot errors that `drop` can only log; it returns `ApiError::InUse` if other
 handles are still alive.
 
-**Fail-stop.** If a commit's `fdatasync` or metadata write fails, the database stops: that write and every
+**Fail-stop.** If a commit's `fdatasync` or metadata write fails, or the manifest write
+of `create_tree`, `rename_tree` or `drop_tree`, the database stops: that operation and every
 later operation on every handle return `ApiError::Poisoned` until the database is reopened,
 which recovers the last durable state. `close` then writes no snapshot and returns
 `Poisoned` too. `db.poison(reason)` stops it the same way on request.

@@ -12,7 +12,8 @@ path to a stable 1.0.0.
 ### Added
 - **Fail-stop.** A commit whose `fdatasync` or metadata write fails poisons the
   database: every operation on every handle returns `ApiError::Poisoned` until it
-  is reopened, and no freelist snapshot is written. `Db::poison(reason)` does the
+  is reopened, and no freelist snapshot is written. So does a failed manifest
+  write or fsync in `create_tree`, `rename_tree` or `drop_tree`. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
 - `ApiError::TreeDropped`, `ApiError::InUse`.
 - `ROADMAP.md`: limitations and the path to 1.0.
@@ -85,6 +86,15 @@ path to a stable 1.0.0.
   (`EntryTooLarge`).
 
 ### Fixed
+- **A created tree could be lost or unopenable after a crash.** `create_tree`
+  made its manifest record durable without flushing the tree's root and
+  metadata pages, so after a power loss the record could name metadata slots
+  that were never written, and the tree could not be opened. Creating
+  a database did not flush the superblock or fsync the directory, so a crash
+  could leave a directory that no longer opened, or lose `manifest.log` with
+  every tree recorded in it. `create_tree` now flushes the data file before
+  appending its record, and open flushes and fsyncs a new database before
+  returning.
 - **Keys of 1349–2036 bytes broke the tree's inserts.** They passed the
   entry-size check, but an internal page holds only two of them, too few to
   split: after a few inserts every `put` of such keys failed with "Index out of
