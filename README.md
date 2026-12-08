@@ -105,7 +105,10 @@ replaced by later commits cannot be reused, so a scan held open for a long time 
 
 **`Db`**: `open(dir)`, `create_tree(name, order)`, `open_tree(name)`, `tree(name, order)`
 (open or create), `rename_tree`, `drop_tree`, `list_trees`, `format_version`, `poison`,
-`close`.
+`close`. Tree names are unique: `create_tree` and `rename_tree` onto a taken name return
+`ApiError::TreeExists`. A tree records its key encoding, and `open_tree` with a key type
+of another encoding returns `ApiError::IncompatibleKeyType`; the value type is not
+recorded or checked.
 
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (returns whether the key was present),
 `txn`, `range(start, end)` (half-open), `range_from(start)`, `len` (counts the leaves,

@@ -93,6 +93,17 @@ path to a stable 1.0.0.
   (`EntryTooLarge`).
 
 ### Fixed
+- **`create_tree` and `rename_tree` onto a taken name orphaned the existing
+  tree.** Both returned `Ok`; the name then opened the new (or renamed) tree,
+  and the old tree's data could not be reached under any name, even after a
+  reopen, while its pages stayed allocated. Both now return
+  `ApiError::TreeExists` (new). The name check runs under the manifest lock,
+  so concurrent creates of one name admit exactly one.
+- **`open_tree` did not check the key type.** A tree created with `u64` keys
+  opened as `Tree<String, _>` and decoded its keys as garbage. `open_tree` now
+  compares the key type's encoding with the one the tree recorded and returns
+  `ApiError::IncompatibleKeyType`, which was defined but never returned. The
+  value type is not recorded, so it is still not checked.
 - **A created tree could be lost or unopenable after a crash.** `create_tree`
   made its manifest record durable without flushing the tree's root and
   metadata pages, so after a power loss the record could name metadata slots

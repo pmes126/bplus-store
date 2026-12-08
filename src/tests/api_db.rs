@@ -1,6 +1,6 @@
 //! Tests for the public embedded API: Db, Tree<K,V>, WriteTxn, RangeIter.
 
-use crate::api::Db;
+use crate::api::{ApiError, Db};
 use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
 use crate::database::manifest::{ManifestRec, TAG_DELETE_TREE};
@@ -180,6 +180,113 @@ fn txn_delete_of_an_absent_key_is_a_no_op() {
     assert_eq!(tree.get(&1).unwrap(), None);
     assert_eq!(tree.get(&2).unwrap().as_deref(), Some("b"));
     assert_eq!(tree.len().unwrap(), 1);
+}
+
+/// Creating a tree under a taken name used to succeed and orphan the existing
+/// tree: the name opened a new, empty tree and the old data was unreachable.
+#[test]
+fn create_tree_rejects_an_existing_name() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 64).unwrap();
+        a.put(&1, &"one".to_string()).unwrap();
+        let err = db
+            .create_tree::<u64, String>("a", 64)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, ApiError::TreeExists(n) if n == "a"),
+            "{err:?}"
+        );
+        let a = db.open_tree::<u64, String>("a").unwrap();
+        assert_eq!(a.get(&1).unwrap().as_deref(), Some("one"));
+    }
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(db.list_trees(), vec!["a".to_string()]);
+    let a = db.open_tree::<u64, String>("a").unwrap();
+    assert_eq!(a.get(&1).unwrap().as_deref(), Some("one"));
+}
+
+/// Concurrent creates of one name: exactly one succeeds.
+#[test]
+fn concurrent_creates_of_one_name_admit_one() {
+    let dir = TempDir::new().unwrap();
+    let db = std::sync::Arc::new(Db::open(dir.path()).unwrap());
+    for round in 0..20 {
+        let name = format!("x{round}");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let created: usize = (0..8)
+            .map(|_| {
+                let (db, start, name) = (
+                    std::sync::Arc::clone(&db),
+                    std::sync::Arc::clone(&start),
+                    name.clone(),
+                );
+                std::thread::spawn(move || {
+                    start.wait();
+                    db.create_tree::<u64, String>(&name, 64).is_ok()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap() as usize)
+            .sum();
+        assert_eq!(created, 1, "{name}");
+    }
+    assert_eq!(db.list_trees().len(), 20);
+}
+
+/// Renaming onto a taken name used to orphan the tree that had it.
+#[test]
+fn rename_tree_rejects_an_existing_name() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, String>("a", 64)
+            .unwrap()
+            .put(&1, &"a".to_string())
+            .unwrap();
+        db.create_tree::<u64, String>("b", 64)
+            .unwrap()
+            .put(&1, &"b".to_string())
+            .unwrap();
+        let err = db.rename_tree("b", "a").unwrap_err();
+        assert!(
+            matches!(&err, ApiError::TreeExists(n) if n == "a"),
+            "{err:?}"
+        );
+        db.rename_tree("a", "a").unwrap();
+    }
+    let db = Db::open(dir.path()).unwrap();
+    let mut names = db.list_trees();
+    names.sort();
+    assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+    for name in ["a", "b"] {
+        let t = db.open_tree::<u64, String>(name).unwrap();
+        assert_eq!(t.get(&1).unwrap().as_deref(), Some(name));
+    }
+}
+
+/// Opening a tree with a key type of another encoding used to succeed and
+/// decode its keys as garbage.
+#[test]
+fn open_tree_rejects_a_different_key_type() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create_tree::<u64, String>("t", 64).unwrap();
+    let err = db.open_tree::<String, String>("t").map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ApiError::IncompatibleKeyType {
+                expected: crate::api::KeyEncodingId::BeU64
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(db.open_tree::<i64, String>("t").is_err());
+    db.open_tree::<u64, Vec<u8>>("t").unwrap();
 }
 
 #[test]

@@ -152,6 +152,10 @@ pages, key encoding and format, order, and a cached root and height). It exists 
 memory and is rebuilt on open by replaying the manifest, then reconciled with each tree's
 metadata slots, which are authoritative for root and height.
 
+Tree names are unique. `create_tree` and `rename_tree` check the name, append their
+record and update the catalog under the manifest lock, so concurrent creates and renames
+cannot claim one name twice; `drop_tree` holds it until the catalog drops the name.
+
 ### Open trees
 
 `Database` keeps a registry `TreeId → OpenTree`: one `SharedBPlusTree` (and so one

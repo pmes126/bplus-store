@@ -56,6 +56,9 @@ pub enum ApiError {
     /// Write transaction exceeded its retry budget.
     #[error("transaction aborted after exhausting retries")]
     TxnAborted,
+    /// `create_tree` or `rename_tree` named a tree that already exists.
+    #[error("tree {0:?} already exists")]
+    TreeExists(String),
     /// The tree was dropped; handles to it no longer work.
     #[error("tree has been dropped")]
     TreeDropped,
@@ -93,6 +96,7 @@ impl From<crate::database::DatabaseError> for ApiError {
     fn from(e: crate::database::DatabaseError) -> Self {
         match e {
             crate::database::DatabaseError::Poisoned(cause) => ApiError::Poisoned(cause),
+            crate::database::DatabaseError::TreeExists(name) => ApiError::TreeExists(name),
             crate::database::DatabaseError::InvalidOrder { order, min } => {
                 ApiError::InvalidOrder { order, min }
             }

@@ -54,6 +54,9 @@ pub enum DatabaseError {
     Metadata(String),
     #[error("not found: {0}")]
     NotFound(String),
+    /// `create_tree` or `rename_tree` named a tree that already exists.
+    #[error("tree {0:?} already exists")]
+    TreeExists(String),
     #[error("version mismatch: {0}")]
     VersionMismatch(String),
     #[error("database is locked by another process")]
@@ -122,6 +125,10 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
 
     /// Creates a new named tree: writes an empty root leaf, seeds the A/B
     /// metadata pages, appends a manifest record, and updates the catalog.
+    ///
+    /// Fails with [`DatabaseError::TreeExists`] if the name is taken. The
+    /// check, the record and the catalog update run under the manifest lock,
+    /// so concurrent creates and renames cannot claim one name twice.
     pub fn create_tree(
         &self,
         name: &str,
@@ -136,6 +143,8 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 min: MIN_ORDER,
             });
         }
+        let mut manifest = self.manifest.lock().unwrap();
+        self.check_name_free(name)?;
         let id = self.alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.
@@ -193,7 +202,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         self.meta_storage
             .flush()
             .map_err(|e| self.fail_stop(format!("flushing a new tree's pages: {e}")))?;
-        let seq = self.append_manifest(rec.clone())?;
+        let seq = self.append_manifest(&mut manifest, rec.clone())?;
 
         // Replay into catalog with the assigned sequence number.
         let mut committed = rec;
@@ -314,11 +323,26 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     /// number. Any failure poisons the database: a failed write may leave a
     /// partial record that stops replay before every later one, and after a failed
     /// fsync a later fsync proves nothing.
-    fn append_manifest(&self, rec: ManifestRec) -> Result<u64, DatabaseError> {
-        let mut w = self.manifest.lock().unwrap();
-        let result = w.append(rec).and_then(|seq| w.fsync().map(|()| seq));
-        drop(w);
-        result.map_err(|e| self.fail_stop(format!("writing the manifest: {e}")))
+    ///
+    /// Takes the locked writer, so the caller can check the catalog and apply
+    /// the record to it under the same lock.
+    fn append_manifest(
+        &self,
+        w: &mut ManifestWriter,
+        rec: ManifestRec,
+    ) -> Result<u64, DatabaseError> {
+        w.append(rec)
+            .and_then(|seq| w.fsync().map(|()| seq))
+            .map_err(|e| self.fail_stop(format!("writing the manifest: {e}")))
+    }
+
+    /// Fails with [`DatabaseError::TreeExists`] if a tree is named `name`.
+    /// Call with the manifest lock held.
+    fn check_name_free(&self, name: &str) -> Result<(), DatabaseError> {
+        if self.catalog.read().unwrap().get_by_name(name).is_some() {
+            return Err(DatabaseError::TreeExists(name.to_string()));
+        }
+        Ok(())
     }
 
     /// Fails with [`DatabaseError::Poisoned`], carrying the first cause, if the
@@ -435,19 +459,30 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     // -----------------------------------------------------------------
 
     /// Renames an existing tree, recording the change in the manifest.
+    ///
+    /// Fails with [`DatabaseError::TreeExists`] if another tree is named
+    /// `new_name`; renaming a tree to its own name does nothing.
     pub fn rename_tree(&self, id: &TreeId, new_name: &str) -> Result<(), DatabaseError> {
         self.check_poisoned()?;
+        let mut manifest = self.manifest.lock().unwrap();
         {
             let cat = self.catalog.read().unwrap();
-            if !cat.metas.contains_key(id) {
+            let Some(meta) = cat.metas.get(id) else {
                 return Err(DatabaseError::NotFound("tree not found".into()));
+            };
+            if meta.name == new_name {
+                return Ok(());
             }
         }
-        let seq = self.append_manifest(ManifestRec::RenameTree {
-            seq: 0,
-            id: *id,
-            new_name: new_name.to_string(),
-        })?;
+        self.check_name_free(new_name)?;
+        let seq = self.append_manifest(
+            &mut manifest,
+            ManifestRec::RenameTree {
+                seq: 0,
+                id: *id,
+                new_name: new_name.to_string(),
+            },
+        )?;
 
         let mut cat = self.catalog.write().unwrap();
         cat.replay_record(&ManifestRec::RenameTree {
@@ -506,7 +541,11 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             gate.close();
         }
 
-        let seq = self.append_manifest(ManifestRec::DeleteTree { seq: 0, id: *id })?;
+        // Held until the catalog drops the name, so a create of the same name
+        // cannot see it taken after the record is durable.
+        let mut manifest = self.manifest.lock().unwrap();
+        let seq =
+            self.append_manifest(&mut manifest, ManifestRec::DeleteTree { seq: 0, id: *id })?;
 
         {
             let mut open = self.open_trees.lock().unwrap();
@@ -516,6 +555,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 .replay_record(&ManifestRec::DeleteTree { seq, id: *id });
             open.remove(id);
         }
+        drop(manifest);
 
         // With the gate drained, the durable metadata holds the last committed
         // root; commits may have landed since the check above, so read it again.

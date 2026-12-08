@@ -51,7 +51,8 @@ impl Db {
         })
     }
 
-    /// Creates a new named tree and returns a typed handle.
+    /// Creates a new named tree and returns a typed handle. Fails with
+    /// [`ApiError::TreeExists`] if the name is taken.
     pub fn create_tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         // Trait Delegation: the caller's K/V types must implement KeyCodec/ValueCodec
@@ -73,12 +74,21 @@ impl Db {
     }
 
     /// Opens an existing named tree from the catalog.
+    ///
+    /// Fails with [`ApiError::IncompatibleKeyType`] if `K` encodes keys
+    /// differently from the type the tree was created with. The value type is
+    /// not recorded, so it cannot be checked.
     pub fn open_tree<K, V>(&self, name: &str) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
         V: ValueCodec,
     {
         let tree_meta = self.database.tree_meta_by_name(name)?;
+        if tree_meta.key_encoding != K::ENCODING {
+            return Err(ApiError::IncompatibleKeyType {
+                expected: tree_meta.key_encoding,
+            });
+        }
         let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
@@ -106,7 +116,8 @@ impl Db {
     ///
     /// The change is recorded durably in the manifest log. After this call,
     /// [`open_tree`](Self::open_tree) with `old_name` will fail and `new_name`
-    /// must be used instead.
+    /// must be used instead. Fails with [`ApiError::TreeExists`] if another
+    /// tree is named `new_name`; renaming a tree to its own name does nothing.
     pub fn rename_tree(&self, old_name: &str, new_name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(old_name)?;
         Ok(self.database.rename_tree(&meta.id, new_name)?)
