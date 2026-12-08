@@ -186,6 +186,12 @@ impl Db {
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
+    pub fn inject_manifest_failure(&self) {
+        self.database.inject_manifest_failure();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub fn simulate_crash(self) {
         self.database.skip_snapshot_on_drop();
     }

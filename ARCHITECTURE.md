@@ -107,6 +107,14 @@ state is rebuilt on open, see *Recovery*).
 On open the log is replayed into the catalog. A truncated trailing record (crash during
 append) is skipped; a CRC mismatch on a complete record is corruption.
 
+Each record is appended and fsynced before the change it records takes effect in
+memory. A failed append or fsync poisons the database (see *Fail-stop*): a partial
+record would stop replay before every later one, and after a failed fsync a later one proves
+nothing. `create_tree` writes the new tree's root leaf and both metadata slots, then
+flushes the data file, before appending `CreateTree`, so a durable record never names
+pages that are not on disk. Creating a database flushes the superblock and fsyncs the
+directory, making `data.db` and `manifest.log` durable before `open` returns.
+
 ### Per-tree metadata (A/B slots)
 
 ```
@@ -160,7 +168,7 @@ while removing a tree, so a tree being dropped cannot be re-registered.
    pages may belong to other trees.
 1. Close the tree's gate and wait for its in-flight writes; later operations on its handles
    return `ApiError::TreeDropped`.
-2. Append `DeleteTree` to the manifest and fsync.
+2. Append `DeleteTree` to the manifest and fsync (a failure poisons the database).
 3. Remove the tree from the catalog and the registry.
 4. Re-read the metadata (commits may have landed since step 0) and retire the node pages
    reachable from its root through the epoch manager, like pages replaced by a commit, so
@@ -403,6 +411,10 @@ flush():
   returns `Ok` even if a later sync failed before it woke.
 
 ### Fail-stop
+
+A commit stops the database on a failure after its CAS, and `create_tree`, `rename_tree`
+and `drop_tree` on a failure to write or sync their manifest record (see *Manifest
+log*); both use the same poison flag.
 
 A failure after the CAS (either `fdatasync` or the metadata write) leaves a root that
 readers may already see but that may not survive a restart. It cannot be rolled back
