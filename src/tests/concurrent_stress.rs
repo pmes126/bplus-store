@@ -192,7 +192,10 @@ fn concurrent_writers_keep_len_exact() {
                             retry(|| tree.put(&key, &format!("w{key}")));
                         }
                         for key in keys.step_by(3) {
-                            retry(|| tree.delete(&key));
+                            retry(|| {
+                                tree.delete(&key)
+                                    .map(|existed| assert!(existed, "key {key}"))
+                            });
                         }
                     })
                 })

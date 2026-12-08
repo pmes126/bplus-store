@@ -14,7 +14,7 @@ use crate::bplustree::transaction::{TxnStatus, WriteTransaction};
 use crate::bplustree::tree::{CommitError, SharedBPlusTree, TreeError};
 use crate::codec::kv::{KeyCodec, ValueCodec};
 use crate::database::gate::{WriteGate, WriteGuard};
-use crate::database::{self, Database};
+use crate::database::{self, Database, DatabaseError};
 use crate::keyfmt::KeyFormat;
 use crate::keyfmt::raw::RawFormat;
 use crate::storage::file_page_storage::FilePageStorage;
@@ -51,7 +51,8 @@ impl Db {
         })
     }
 
-    /// Creates a new named tree and returns a typed handle.
+    /// Creates a new named tree and returns a typed handle. Fails with
+    /// [`ApiError::TreeExists`] if the name is taken.
     pub fn create_tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         // Trait Delegation: the caller's K/V types must implement KeyCodec/ValueCodec
@@ -73,12 +74,21 @@ impl Db {
     }
 
     /// Opens an existing named tree from the catalog.
+    ///
+    /// Fails with [`ApiError::IncompatibleKeyType`] if `K` encodes keys
+    /// differently from the type the tree was created with. The value type is
+    /// not recorded, so it cannot be checked.
     pub fn open_tree<K, V>(&self, name: &str) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
         V: ValueCodec,
     {
         let tree_meta = self.database.tree_meta_by_name(name)?;
+        if tree_meta.key_encoding != K::ENCODING {
+            return Err(ApiError::IncompatibleKeyType {
+                expected: tree_meta.key_encoding,
+            });
+        }
         let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
@@ -89,16 +99,24 @@ impl Db {
         })
     }
 
-    /// Opens an existing tree, or creates one with the given `order` if it
-    /// does not exist yet.
+    /// Opens an existing tree, or creates one with the given `order` if no
+    /// tree has this name. Any other error from opening (e.g. an incompatible
+    /// key type, corruption) is returned; it never creates a tree in place of
+    /// one that exists.
     pub fn tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
         V: ValueCodec,
     {
-        match self.open_tree(name) {
-            Ok(t) => Ok(t),
-            Err(_) => self.create_tree(name, order),
+        loop {
+            match self.open_tree(name) {
+                Err(ApiError::TreeNotFound(_)) => match self.create_tree(name, order) {
+                    // Created by another thread since the open: open it.
+                    Err(ApiError::TreeExists(_)) => continue,
+                    created => return created,
+                },
+                opened => return opened,
+            }
         }
     }
 
@@ -106,10 +124,13 @@ impl Db {
     ///
     /// The change is recorded durably in the manifest log. After this call,
     /// [`open_tree`](Self::open_tree) with `old_name` will fail and `new_name`
-    /// must be used instead.
+    /// must be used instead. Fails with [`ApiError::TreeExists`] if another
+    /// tree is named `new_name`; renaming a tree to its own name does nothing.
     pub fn rename_tree(&self, old_name: &str, new_name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(old_name)?;
-        Ok(self.database.rename_tree(&meta.id, new_name)?)
+        self.database
+            .rename_tree(&meta.id, new_name)
+            .map_err(|e| with_tree_name(e, old_name))
     }
 
     /// Stops the database (fail-stop), for a client that hit an unrecoverable
@@ -131,7 +152,9 @@ impl Db {
     /// [`open_tree`](Self::open_tree) with `name` will fail.
     pub fn drop_tree(&self, name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(name)?;
-        Ok(self.database.drop_tree(&meta.id)?)
+        self.database
+            .drop_tree(&meta.id)
+            .map_err(|e| with_tree_name(e, name))
     }
 
     /// Returns the names of all trees currently in the catalog.
@@ -247,11 +270,12 @@ where
         }
     }
 
-    /// Commits `txn`. A commit that published its root but could not make it
-    /// durable poisons the database (fail-stop).
-    fn commit(&self, mut txn: WriteTransaction) -> Result<(), ApiError> {
+    /// Commits `txn`, returning how many of its deletes removed a key. A commit
+    /// that published its root but could not make it durable poisons the
+    /// database (fail-stop).
+    fn commit(&self, mut txn: WriteTransaction) -> Result<usize, ApiError> {
         match txn.commit(&self.inner) {
-            Ok(TxnStatus::Committed) => Ok(()),
+            Ok(TxnStatus::Committed { deleted }) => Ok(deleted),
             Ok(TxnStatus::Aborted) => Err(ApiError::TxnAborted),
             Err(TreeError::Commit(CommitError::NotDurable(cause))) => {
                 self.database.poison(cause);
@@ -267,7 +291,7 @@ where
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.insert(key.encode(), value.encode());
-        self.commit(txn)
+        self.commit(txn).map(|_| ())
     }
 
     /// Returns the value for `key`, or `None` if the key is absent.
@@ -287,12 +311,13 @@ where
         Ok(self.inner.contains_key(kb)?)
     }
 
-    /// Deletes the value for `key`. Returns an error if the key is not found.
-    pub fn delete(&self, key: &K) -> Result<(), ApiError> {
+    /// Deletes the value for `key`. Returns whether the key was present; deleting
+    /// an absent key is not an error and writes nothing.
+    pub fn delete(&self, key: &K) -> Result<bool, ApiError> {
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.delete(key.encode());
-        self.commit(txn)
+        Ok(self.commit(txn)? > 0)
     }
 
     /// Starts a batched write transaction.
@@ -347,7 +372,10 @@ where
         Ok(self.inner.is_empty()?)
     }
 
-    /// Returns the current height of the tree (1 = single leaf).
+    /// Returns the current height of the tree (1 = single leaf); for tests and
+    /// benchmarks only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub fn height(&self) -> u64 {
         self.inner.get_height()
     }
@@ -377,7 +405,8 @@ where
         self.inner.insert(key.encode(), value.encode());
     }
 
-    /// Stages a delete of `key`.
+    /// Stages a delete of `key`. If the key is absent when the transaction
+    /// commits, the delete does nothing.
     pub fn delete(&mut self, key: &K) {
         self.inner.delete(key.encode());
     }
@@ -386,7 +415,17 @@ where
     /// the retry budget is exhausted.
     pub fn commit(self) -> Result<(), ApiError> {
         let _write = self.tree.begin_write()?;
-        self.tree.commit(self.inner)
+        self.tree.commit(self.inner).map(|_| ())
+    }
+}
+
+/// Converts `e`, naming the tree in a not-found error: the database layer
+/// looks trees up by id, and finds none only if the tree was dropped after the
+/// caller resolved its name.
+fn with_tree_name(e: DatabaseError, name: &str) -> ApiError {
+    match e {
+        DatabaseError::TreeNotFound(_) => ApiError::TreeNotFound(name.to_string()),
+        e => e.into(),
     }
 }
 
@@ -424,11 +463,11 @@ where
         };
         let key = match K::decode(&key_bytes) {
             Ok(k) => k,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Err(e.into())),
         };
         let value = match V::decode(&val_bytes) {
             Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Err(e.into())),
         };
         Some(Ok((key, value)))
     }

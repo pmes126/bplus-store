@@ -30,6 +30,37 @@ path to a stable 1.0.0.
   `ApiError::InvalidOrder`. Both constants are exported from `api`.
 
 ### Changed
+- **`Tree::delete` returns `Result<bool>` (breaking API)**: whether the key was
+  present. Deleting an absent key is no longer an error, and in a `WriteTxn` it
+  no longer fails the whole transaction: the delete does nothing and the other
+  operations commit. A transaction that changes nothing (no operations, or only
+  deletes of absent keys) publishes no new version and does not sync.
+- **`ApiError` is `#[non_exhaustive]` (breaking API)**: a `match` on it needs a
+  wildcard arm, so later releases can add variants without breaking callers.
+- **Codec `decode` returns `DecodeError` (breaking API)** instead of
+  `ApiError`. `DecodeError` wraps the codec's own error (`DecodeError::new`
+  takes any error or a message), and callers recover it from
+  `ApiError::Decode(DecodeError)` with `get_ref().downcast_ref()`. Previously a
+  codec stringified its error into `ApiError::Decode(String)` and could return
+  any `ApiError`, which reads passed through unchanged. `ApiError` being
+  `Send + Sync` is now pinned by `handles_are_send_and_sync`.
+- **`KeyCodec` is sealed (breaking API)**: only `u64`, `i64`, `String` and
+  `Vec<u8>` implement it. A user implementation had to claim one of the
+  built-in `KeyEncodingId`s, so `open_tree` could not tell two such codecs
+  apart, and an encoding that does not preserve order breaks scans. Other key
+  types can be encoded to an order-preserving `Vec<u8>`. `KeyEncodingId` is
+  `#[non_exhaustive]`, so key types can be added later.
+- **Typed errors (breaking API).** Errors a caller can act on have their own
+  `ApiError` variants instead of strings in `Internal` or `Tree`:
+  `TreeNotFound(name)` (`open_tree`, `rename_tree`, `drop_tree`), `Locked`
+  (another process has the database open), `IncompatibleFormat` (another
+  format version or page size), `Corruption` (bad superblock magic or CRC,
+  unreadable tree metadata, a damaged manifest record), and
+  `EntryTooLarge { len, max }`. I/O errors arrive as `Io`, keeping the
+  `io::Error`. `Internal` now means a bug. Removed: `Tree`, `Commit` and
+  `Storage`, folded into these, and `BadRangeBounds`, which nothing returned;
+  a range with `end <= start` is empty. `MAX_ENTRY_PAYLOAD` is exported from
+  `api`.
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
   the last handle is dropped. A `Tree` keeps working after the `Db` is dropped.
@@ -81,11 +112,32 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Removed
+- **Internal items from the public API (breaking API).** The `codec` module is
+  private: its node codecs (`codec::bincode`) and buffer-level codec traits
+  were reachable from outside. `KeyCodec`, `ValueCodec` and `DecodeError` are
+  exported from `api`. Also removed: the `TreeId` re-export (no public
+  function takes or returns one) and `Tree::height` (now only with the
+  `testing` feature, for benchmarks).
 - **`KeyLimits` (breaking API).** It was written to the manifest but never
   enforced, and no public API accepted it; oversized entries are still rejected
   (`EntryTooLarge`).
 
 ### Fixed
+- **`Db::tree` created a tree on any error from opening it**, not only when the
+  name was missing; with an incompatible key type it now returns
+  `IncompatibleKeyType` instead of trying to create. Two threads calling it for
+  one missing name both get the tree.
+- **`create_tree` and `rename_tree` onto a taken name orphaned the existing
+  tree.** Both returned `Ok`; the name then opened the new (or renamed) tree,
+  and the old tree's data could not be reached under any name, even after a
+  reopen, while its pages stayed allocated. Both now return
+  `ApiError::TreeExists` (new). The name check runs under the manifest lock,
+  so concurrent creates of one name admit exactly one.
+- **`open_tree` did not check the key type.** A tree created with `u64` keys
+  opened as `Tree<String, _>` and decoded its keys as garbage. `open_tree` now
+  compares the key type's encoding with the one the tree recorded and returns
+  `ApiError::IncompatibleKeyType`, which was defined but never returned. The
+  value type is not recorded, so it is still not checked.
 - **A created tree could be lost or unopenable after a crash.** `create_tree`
   made its manifest record durable without flushing the tree's root and
   metadata pages, so after a power loss the record could name metadata slots

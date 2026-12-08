@@ -50,12 +50,16 @@ pub enum DatabaseError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
-    #[error("metadata error: {0}")]
-    Metadata(String),
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("version mismatch: {0}")]
-    VersionMismatch(String),
+    /// No tree has this name.
+    #[error("tree {0:?} not found")]
+    TreeNotFound(String),
+    /// `create_tree` or `rename_tree` named a tree that already exists.
+    #[error("tree {0:?} already exists")]
+    TreeExists(String),
+    /// The database was written by an incompatible build (format version or
+    /// page size).
+    #[error("incompatible database format: {0}")]
+    IncompatibleFormat(String),
     #[error("database is locked by another process")]
     Locked,
     #[error("database corruption: {0}")]
@@ -122,6 +126,10 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
 
     /// Creates a new named tree: writes an empty root leaf, seeds the A/B
     /// metadata pages, appends a manifest record, and updates the catalog.
+    ///
+    /// Fails with [`DatabaseError::TreeExists`] if the name is taken. The
+    /// check, the record and the catalog update run under the manifest lock,
+    /// so concurrent creates and renames cannot claim one name twice.
     pub fn create_tree(
         &self,
         name: &str,
@@ -136,6 +144,8 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 min: MIN_ORDER,
             });
         }
+        let mut manifest = self.manifest.lock().unwrap();
+        self.check_name_free(name)?;
         let id = self.alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.
@@ -164,13 +174,13 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             meta_a,
             &init_meta,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
         MetadataManager::commit_metadata_with_object(
             self.meta_storage.as_ref(),
             meta_b,
             &init_meta,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
 
         // Append manifest record.
         let rec = ManifestRec::CreateTree {
@@ -193,7 +203,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         self.meta_storage
             .flush()
             .map_err(|e| self.fail_stop(format!("flushing a new tree's pages: {e}")))?;
-        let seq = self.append_manifest(rec.clone())?;
+        let seq = self.append_manifest(&mut manifest, rec.clone())?;
 
         // Replay into catalog with the assigned sequence number.
         let mut committed = rec;
@@ -207,7 +217,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         cat.metas
             .get(&id)
             .cloned()
-            .ok_or_else(|| DatabaseError::NotFound("tree not found after create".into()))
+            .ok_or_else(|| DatabaseError::TreeNotFound(name.to_string()))
     }
 
     /// Looks up a tree by name and returns its catalog metadata.
@@ -215,7 +225,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         let cat = self.catalog.read().unwrap();
         cat.get_by_name(name)
             .cloned()
-            .ok_or_else(|| DatabaseError::NotFound(format!("tree {name:?} not found")))
+            .ok_or_else(|| DatabaseError::TreeNotFound(name.to_string()))
     }
 
     /// Returns the live, shared state of a tree in the catalog, opening it on
@@ -240,7 +250,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .metas
             .contains_key(&tree_meta.id)
         {
-            return Err(DatabaseError::NotFound("tree not found".into()));
+            return Err(DatabaseError::TreeNotFound(tree_meta.name.clone()));
         }
 
         let (meta, active_slot) = MetadataManager::read_active_meta_and_slot(
@@ -248,7 +258,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             tree_meta.meta_a,
             tree_meta.meta_b,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
 
         let bpt = BPlusTree::open(
             Arc::clone(&self.node_storage),
@@ -314,11 +324,26 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     /// number. Any failure poisons the database: a failed write may leave a
     /// partial record that stops replay before every later one, and after a failed
     /// fsync a later fsync proves nothing.
-    fn append_manifest(&self, rec: ManifestRec) -> Result<u64, DatabaseError> {
-        let mut w = self.manifest.lock().unwrap();
-        let result = w.append(rec).and_then(|seq| w.fsync().map(|()| seq));
-        drop(w);
-        result.map_err(|e| self.fail_stop(format!("writing the manifest: {e}")))
+    ///
+    /// Takes the locked writer, so the caller can check the catalog and apply
+    /// the record to it under the same lock.
+    fn append_manifest(
+        &self,
+        w: &mut ManifestWriter,
+        rec: ManifestRec,
+    ) -> Result<u64, DatabaseError> {
+        w.append(rec)
+            .and_then(|seq| w.fsync().map(|()| seq))
+            .map_err(|e| self.fail_stop(format!("writing the manifest: {e}")))
+    }
+
+    /// Fails with [`DatabaseError::TreeExists`] if a tree is named `name`.
+    /// Call with the manifest lock held.
+    fn check_name_free(&self, name: &str) -> Result<(), DatabaseError> {
+        if self.catalog.read().unwrap().get_by_name(name).is_some() {
+            return Err(DatabaseError::TreeExists(name.to_string()));
+        }
+        Ok(())
     }
 
     /// Fails with [`DatabaseError::Poisoned`], carrying the first cause, if the
@@ -435,19 +460,30 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     // -----------------------------------------------------------------
 
     /// Renames an existing tree, recording the change in the manifest.
+    ///
+    /// Fails with [`DatabaseError::TreeExists`] if another tree is named
+    /// `new_name`; renaming a tree to its own name does nothing.
     pub fn rename_tree(&self, id: &TreeId, new_name: &str) -> Result<(), DatabaseError> {
         self.check_poisoned()?;
+        let mut manifest = self.manifest.lock().unwrap();
         {
             let cat = self.catalog.read().unwrap();
-            if !cat.metas.contains_key(id) {
-                return Err(DatabaseError::NotFound("tree not found".into()));
+            let Some(meta) = cat.metas.get(id) else {
+                return Err(DatabaseError::TreeNotFound(format!("id {id}")));
+            };
+            if meta.name == new_name {
+                return Ok(());
             }
         }
-        let seq = self.append_manifest(ManifestRec::RenameTree {
-            seq: 0,
-            id: *id,
-            new_name: new_name.to_string(),
-        })?;
+        self.check_name_free(new_name)?;
+        let seq = self.append_manifest(
+            &mut manifest,
+            ManifestRec::RenameTree {
+                seq: 0,
+                id: *id,
+                new_name: new_name.to_string(),
+            },
+        )?;
 
         let mut cat = self.catalog.write().unwrap();
         cat.replay_record(&ManifestRec::RenameTree {
@@ -476,7 +512,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             cat.metas
                 .get(id)
                 .cloned()
-                .ok_or_else(|| DatabaseError::NotFound("tree not found".into()))?
+                .ok_or_else(|| DatabaseError::TreeNotFound(format!("id {id}")))?
         };
 
         // Dropping frees every page reachable from the tree's committed root, and
@@ -506,7 +542,11 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             gate.close();
         }
 
-        let seq = self.append_manifest(ManifestRec::DeleteTree { seq: 0, id: *id })?;
+        // Held until the catalog drops the name, so a create of the same name
+        // cannot see it taken after the record is durable.
+        let mut manifest = self.manifest.lock().unwrap();
+        let seq =
+            self.append_manifest(&mut manifest, ManifestRec::DeleteTree { seq: 0, id: *id })?;
 
         {
             let mut open = self.open_trees.lock().unwrap();
@@ -516,6 +556,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
                 .replay_record(&ManifestRec::DeleteTree { seq, id: *id });
             open.remove(id);
         }
+        drop(manifest);
 
         // With the gate drained, the durable metadata holds the last committed
         // root; commits may have landed since the check above, so read it again.
@@ -605,7 +646,7 @@ fn read_superblock<S: PageStorage>(storage: &S) -> Result<Superblock, DatabaseEr
             .expect("superblock size fits in page"),
     )
     .map_err(DatabaseError::Io)?;
-    sb.validate().map_err(DatabaseError::Io)?;
+    sb.validate()?;
     Ok(*sb)
 }
 
@@ -1015,11 +1056,24 @@ fn data_file_pages(data_path: &Path) -> Result<u64, DatabaseError> {
 fn replay_manifest(reader: &mut ManifestReader) -> Result<(Catalog, u64), DatabaseError> {
     let mut catalog = Catalog::new();
     let mut last_seq = 0u64;
-    while let Some(rec) = reader.read_next()? {
+    while let Some(rec) = reader.read_next().map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => DatabaseError::Corruption(format!("manifest: {e}")),
+        _ => DatabaseError::Io(e),
+    })? {
         last_seq = seq_of(&rec);
         catalog.replay_record(&rec);
     }
     Ok((catalog, last_seq))
+}
+
+/// A failed metadata read or write: I/O errors stay I/O errors, the rest
+/// (checksum mismatch, undecodable page) are corruption.
+fn metadata_error(e: crate::storage::metadata_manager::MetadataError) -> DatabaseError {
+    use crate::storage::metadata_manager::MetadataError;
+    match e {
+        MetadataError::Io(e) => DatabaseError::Io(e),
+        e => DatabaseError::Corruption(format!("tree metadata: {e}")),
+    }
 }
 
 fn seq_of(rec: &ManifestRec) -> u64 {
@@ -1041,16 +1095,16 @@ fn collect_tree_pages<S: PageStorage + Send + Sync + 'static>(
     while let Some(node_id) = stack.pop() {
         let node = node_storage
             .read_node_view(node_id)?
-            .ok_or_else(|| DatabaseError::NotFound(format!("node {node_id} not found")))?;
+            .ok_or_else(|| DatabaseError::Corruption(format!("node {node_id} not found")))?;
         pages.push(node_id);
 
         if node.is_internal() {
             let n_children = node.children_len().map_err(|e| {
-                DatabaseError::Metadata(format!("failed to read children count: {e}"))
+                DatabaseError::Corruption(format!("failed to read children count: {e}"))
             })?;
             for i in 0..n_children {
                 let child_id = node.child_ptr_at(i).map_err(|e| {
-                    DatabaseError::Metadata(format!("failed to read child pointer: {e}"))
+                    DatabaseError::Corruption(format!("failed to read child pointer: {e}"))
                 })?;
                 stack.push(child_id);
             }

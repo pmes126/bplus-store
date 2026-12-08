@@ -152,6 +152,10 @@ pages, key encoding and format, order, and a cached root and height). It exists 
 memory and is rebuilt on open by replaying the manifest, then reconciled with each tree's
 metadata slots, which are authoritative for root and height.
 
+Tree names are unique. `create_tree` and `rename_tree` check the name, append their
+record and update the catalog under the manifest lock, so concurrent creates and renames
+cannot claim one name twice; `drop_tree` holds it until the catalog drops the name.
+
 ### Open trees
 
 `Database` keeps a registry `TreeId → OpenTree`: one `SharedBPlusTree` (and so one
@@ -541,7 +545,15 @@ searches it: O(n) per search, dominated by that pass. Hot paths use a stack scra
 | `Utf8` | UTF-8 bytes |
 | `RawBytes` | unchanged |
 
-Codecs must preserve order: search and range scans compare bytes.
+Codecs must preserve order: search and range scans compare bytes. `KeyCodec` is sealed
+(a private supertrait implemented for the four types above), so every key encoding is one
+of these, and the `KeyEncodingId` a tree records identifies its key type exactly.
+`ValueCodec` is open.
+
+`decode` on both traits returns `DecodeError`, a box around the codec's own error (like
+`io::Error`), not `ApiError`: a codec can only report a decode failure. It is transparent:
+`ApiError::Decode` displays `decode: ` and the codec's message, and the chain continues
+with that error's own source.
 
 ---
 

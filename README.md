@@ -105,15 +105,36 @@ replaced by later commits cannot be reused, so a scan held open for a long time 
 
 **`Db`**: `open(dir)`, `create_tree(name, order)`, `open_tree(name)`, `tree(name, order)`
 (open or create), `rename_tree`, `drop_tree`, `list_trees`, `format_version`, `poison`,
-`close`.
+`close`. Tree names are unique: `create_tree` and `rename_tree` onto a taken name return
+`ApiError::TreeExists`. A tree records its key encoding, and `open_tree` with a key type
+of another encoding returns `ApiError::IncompatibleKeyType`; the value type is not
+recorded or checked.
 
-**`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (errors if the key is absent),
-`txn`, `range(start, end)` (half-open), `range_from(start)`, `len` (counts the leaves,
-O(n)), `is_empty`, `height`.
+**`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (returns whether the key was present),
+`txn`, `range(start, end)` (half-open; empty if `end <= start`), `range_from(start)`, `len` (counts the leaves,
+O(n)), `is_empty`.
 
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
-the tree's state at commit time. Commit retries up to 10 times on conflict, then returns
-`ApiError::TxnAborted`.
+the tree's state at commit time; a `delete` of a key absent then does nothing. Commit
+retries up to 10 times on conflict, then returns `ApiError::TxnAborted`. A transaction
+that changes nothing writes nothing.
+
+**Codecs.** Keys and values are stored through `KeyCodec` and `ValueCodec`, implemented
+for `u64`, `i64`, `String`, and `Vec<u8>`; implement `ValueCodec` for your own value types.
+`KeyCodec` is sealed: keys are compared as encoded bytes, so each key encoding must
+preserve order and is recorded with the tree. For another key type, encode it to an
+order-preserving `Vec<u8>` yourself. `KeyEncodingId` is `#[non_exhaustive]`.
+`decode` returns `DecodeError`, which wraps the codec's own error
+(`DecodeError::new(e)`); callers receive it as `ApiError::Decode` and can recover the
+original with `get_ref().downcast_ref::<E>()`. `encode` cannot fail: if serializing a
+value can, serialize it before the write and store a `Vec<u8>`.
+
+**`ApiError`** is `#[non_exhaustive]`: later releases may add variants, so a `match` on it
+needs a wildcard arm. Errors a caller can act on have their own variants: `TreeNotFound`,
+`TreeExists`, `IncompatibleKeyType`, `Locked`, `IncompatibleFormat` (another format version
+or page size), `Corruption`, `KeyTooLarge`, `EntryTooLarge`, `InvalidOrder`, `TxnAborted`,
+`TreeDropped`, `InUse`, `Poisoned`, `Decode`, and `Io` (keeping the `io::Error` and its
+kind). `Internal` means a bug.
 
 **Handles.** Every handle to a tree (each `open_tree` or `create_tree` result) shares one
 committed root, so handles see each other's writes and their commits conflict and retry
@@ -273,7 +294,7 @@ storage, LMDB or redb.
 
 - Key codecs must preserve order, or range scans return wrong results.
 - Keys over 1348 bytes are rejected with `ApiError::KeyTooLarge`, and entries (key + value)
-  over 2036 bytes with `ApiError::Tree` (`TreeError::EntryTooLarge`). Near the key limit an
+  over 2036 bytes (`MAX_ENTRY_PAYLOAD`) with `ApiError::EntryTooLarge`. Near the key limit an
   internal node holds only three keys, so the tree gets deep: keep keys short.
 - `create_tree` rejects orders below 3 with `ApiError::InvalidOrder`.
 - The database stays open, and locked, while any handle is alive, including a `Tree`

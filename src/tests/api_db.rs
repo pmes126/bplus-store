@@ -1,6 +1,6 @@
 //! Tests for the public embedded API: Db, Tree<K,V>, WriteTxn, RangeIter.
 
-use crate::api::Db;
+use crate::api::{ApiError, Db};
 use crate::database::manifest::reader::ManifestReader;
 use crate::database::manifest::writer::ManifestWriter;
 use crate::database::manifest::{ManifestRec, TAG_DELETE_TREE};
@@ -153,12 +153,321 @@ fn delete_removes_key() {
 }
 
 #[test]
-fn delete_missing_key_returns_error() {
+fn delete_reports_whether_the_key_was_present() {
     let dir = TempDir::new().unwrap();
     let db = Db::open(dir.path()).unwrap();
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
-    let result = tree.delete(&999);
-    assert!(result.is_err(), "delete of non-existent key should fail");
+    assert!(!tree.delete(&999).unwrap(), "absent key");
+    tree.put(&1, &"v".to_string()).unwrap();
+    assert!(tree.delete(&1).unwrap(), "present key");
+    assert!(!tree.delete(&1).unwrap(), "already deleted");
+    assert_eq!(tree.get(&1).unwrap(), None);
+}
+
+/// A delete of an absent key inside a transaction does nothing; the
+/// transaction's other operations still commit.
+#[test]
+fn txn_delete_of_an_absent_key_is_a_no_op() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    tree.put(&1, &"a".to_string()).unwrap();
+    let mut txn = tree.txn();
+    txn.delete(&999);
+    txn.delete(&1);
+    txn.insert(&2, &"b".to_string());
+    txn.commit().unwrap();
+    assert_eq!(tree.get(&1).unwrap(), None);
+    assert_eq!(tree.get(&2).unwrap().as_deref(), Some("b"));
+    assert_eq!(tree.len().unwrap(), 1);
+}
+
+/// Creating a tree under a taken name used to succeed and orphan the existing
+/// tree: the name opened a new, empty tree and the old data was unreachable.
+#[test]
+fn create_tree_rejects_an_existing_name() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 64).unwrap();
+        a.put(&1, &"one".to_string()).unwrap();
+        let err = db
+            .create_tree::<u64, String>("a", 64)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, ApiError::TreeExists(n) if n == "a"),
+            "{err:?}"
+        );
+        let a = db.open_tree::<u64, String>("a").unwrap();
+        assert_eq!(a.get(&1).unwrap().as_deref(), Some("one"));
+    }
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(db.list_trees(), vec!["a".to_string()]);
+    let a = db.open_tree::<u64, String>("a").unwrap();
+    assert_eq!(a.get(&1).unwrap().as_deref(), Some("one"));
+}
+
+/// Concurrent creates of one name: exactly one succeeds.
+#[test]
+fn concurrent_creates_of_one_name_admit_one() {
+    let dir = TempDir::new().unwrap();
+    let db = std::sync::Arc::new(Db::open(dir.path()).unwrap());
+    for round in 0..20 {
+        let name = format!("x{round}");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let created: usize = (0..8)
+            .map(|_| {
+                let (db, start, name) = (
+                    std::sync::Arc::clone(&db),
+                    std::sync::Arc::clone(&start),
+                    name.clone(),
+                );
+                std::thread::spawn(move || {
+                    start.wait();
+                    db.create_tree::<u64, String>(&name, 64).is_ok()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap() as usize)
+            .sum();
+        assert_eq!(created, 1, "{name}");
+    }
+    assert_eq!(db.list_trees().len(), 20);
+}
+
+/// Renaming onto a taken name used to orphan the tree that had it.
+#[test]
+fn rename_tree_rejects_an_existing_name() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, String>("a", 64)
+            .unwrap()
+            .put(&1, &"a".to_string())
+            .unwrap();
+        db.create_tree::<u64, String>("b", 64)
+            .unwrap()
+            .put(&1, &"b".to_string())
+            .unwrap();
+        let err = db.rename_tree("b", "a").unwrap_err();
+        assert!(
+            matches!(&err, ApiError::TreeExists(n) if n == "a"),
+            "{err:?}"
+        );
+        db.rename_tree("a", "a").unwrap();
+    }
+    let db = Db::open(dir.path()).unwrap();
+    let mut names = db.list_trees();
+    names.sort();
+    assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+    for name in ["a", "b"] {
+        let t = db.open_tree::<u64, String>(name).unwrap();
+        assert_eq!(t.get(&1).unwrap().as_deref(), Some(name));
+    }
+}
+
+/// Opening a tree with a key type of another encoding used to succeed and
+/// decode its keys as garbage.
+#[test]
+fn open_tree_rejects_a_different_key_type() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create_tree::<u64, String>("t", 64).unwrap();
+    let err = db.open_tree::<String, String>("t").map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ApiError::IncompatibleKeyType {
+                expected: crate::api::KeyEncodingId::BeU64
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(db.open_tree::<i64, String>("t").is_err());
+    db.open_tree::<u64, Vec<u8>>("t").unwrap();
+}
+
+/// Errors a caller can act on arrive as their own variants, not as strings.
+#[test]
+fn errors_are_typed() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, String>("t", 64).unwrap();
+
+    let err = db.open_tree::<u64, String>("nope").map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+    let err = db.drop_tree("nope").unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+    let err = db.rename_tree("nope", "x").unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Locked), "{err:?}");
+
+    let big = "x".repeat(crate::api::MAX_ENTRY_PAYLOAD);
+    let err = t.put(&1, &big).unwrap_err();
+    assert!(
+        matches!(err, ApiError::EntryTooLarge { len, max }
+            if len == 8 + big.len() && max == crate::api::MAX_ENTRY_PAYLOAD),
+        "{err:?}"
+    );
+    t.put(&1, &"x".repeat(crate::api::MAX_ENTRY_PAYLOAD - 8))
+        .unwrap();
+}
+
+/// `Db::tree` creates a tree only when none has the name. It used to create
+/// on any open error, which also hides the real error.
+#[test]
+fn db_tree_creates_only_a_missing_tree() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.tree::<u64, String>("t", 64)
+        .unwrap()
+        .put(&1, &"v".to_string())
+        .unwrap();
+    let t = db.tree::<u64, String>("t", 64).unwrap();
+    assert_eq!(t.get(&1).unwrap().as_deref(), Some("v"));
+    let err = db.tree::<String, String>("t", 64).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(err, ApiError::IncompatibleKeyType { .. }),
+        "{err:?}"
+    );
+}
+
+/// A range whose end is not after its start is empty.
+#[test]
+fn reversed_range_is_empty() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, String>("t", 4).unwrap();
+    for i in 0..100u64 {
+        t.put(&i, &"v".to_string()).unwrap();
+    }
+    assert_eq!(t.range(&50, &10).unwrap().count(), 0);
+    assert_eq!(t.range(&50, &50).unwrap().count(), 0);
+    assert_eq!(t.range(&10, &50).unwrap().count(), 40);
+}
+
+/// Open tells a damaged superblock from one written by an incompatible build.
+#[test]
+fn open_reports_corruption_and_incompatible_versions_apart() {
+    use crate::database::superblock::Superblock;
+    use std::os::unix::fs::FileExt;
+    use zerocopy::AsBytes;
+
+    let dir = TempDir::new().unwrap();
+    drop(Db::open(dir.path()).unwrap());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    let mut buf = [0u8; std::mem::size_of::<Superblock>()];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    let good = *Superblock::from_bytes(&buf).unwrap();
+
+    let mut sb = good;
+    sb.version += 1;
+    file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::IncompatibleFormat(_)), "{err:?}");
+
+    file.write_all_at(good.as_bytes(), 0).unwrap();
+    file.write_all_at(&[0xFF], 20).unwrap();
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Corruption(_)), "{err:?}");
+
+    file.write_all_at(good.as_bytes(), 0).unwrap();
+    Db::open(dir.path()).unwrap();
+}
+
+/// A user codec returns its own error from `decode`; callers get it back
+/// from `ApiError::Decode` intact, by downcasting, from `get` and from scans.
+#[test]
+fn a_codec_error_reaches_the_caller_intact() {
+    use crate::api::{DecodeError, ValueCodec};
+    use std::error::Error;
+
+    #[derive(Debug, PartialEq)]
+    struct BadVersion(u8);
+    impl std::fmt::Display for BadVersion {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "unknown record version {}", self.0)
+        }
+    }
+    impl Error for BadVersion {}
+
+    /// A record with a version byte: only version 1 decodes.
+    struct Record(Vec<u8>);
+    impl ValueCodec for Record {
+        fn encode(&self) -> Vec<u8> {
+            self.0.clone()
+        }
+        fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+            match bytes.first() {
+                Some(1) => Ok(Record(bytes.to_vec())),
+                Some(&v) => Err(DecodeError::new(BadVersion(v))),
+                None => Err(DecodeError::new("empty record")),
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Record>("t", 64).unwrap();
+    t.put(&1, &Record(vec![1, 10])).unwrap();
+    t.put(&2, &Record(vec![7, 20])).unwrap();
+    t.put(&3, &Record(vec![])).unwrap();
+
+    assert!(t.get(&1).unwrap().is_some());
+    let check = |err: ApiError, expected: Option<BadVersion>| {
+        let ApiError::Decode(e) = &err else {
+            panic!("expected Decode, got {err:?}")
+        };
+        assert_eq!(e.get_ref().downcast_ref::<BadVersion>(), expected.as_ref());
+        // The message appears once: not repeated by a source in the chain.
+        assert!(err.source().is_none());
+    };
+    assert_eq!(
+        t.get(&2).map(|_| ()).unwrap_err().to_string(),
+        "decode: unknown record version 7"
+    );
+    check(t.get(&2).map(|_| ()).unwrap_err(), Some(BadVersion(7)));
+    let err = t.get(&3).map(|_| ()).unwrap_err();
+    assert_eq!(err.to_string(), "decode: empty record");
+    check(err, None);
+
+    let mut scan = t.range_from(&0).unwrap();
+    assert!(scan.next().unwrap().is_ok());
+    check(
+        scan.next().unwrap().map(|_| ()).unwrap_err(),
+        Some(BadVersion(7)),
+    );
+}
+
+/// A built-in codec reports bytes it cannot decode as `ApiError::Decode`.
+#[test]
+fn builtin_codecs_report_undecodable_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create_tree::<u64, Vec<u8>>("t", 64)
+        .unwrap()
+        .put(&1, &vec![0xFF, 0xFE])
+        .unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let err = t.get(&1).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Decode(_)), "{err:?}");
 }
 
 #[test]
@@ -990,7 +1299,10 @@ fn open_rejects_a_different_page_size() {
 
     rewrite_page_size(8192);
     let err = Db::open(dir.path()).err().expect("page size mismatch");
-    assert!(err.to_string().contains("page size is 8192"), "{err}");
+    assert!(
+        matches!(&err, ApiError::IncompatibleFormat(m) if m.contains("page size is 8192")),
+        "{err:?}"
+    );
 
     rewrite_page_size(4096);
     let db = Db::open(dir.path()).unwrap();
@@ -2402,7 +2714,7 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
 
     let db = Db::open(dir.path()).unwrap();
     match db.drop_tree("a") {
-        Err(crate::api::ApiError::Internal(msg)) => {
+        Err(ApiError::Corruption(msg)) => {
             assert!(msg.contains("unreadable metadata"), "{msg}")
         }
         other => panic!("expected the drop to be refused, got {other:?}"),
@@ -2440,6 +2752,9 @@ fn handles_are_send_and_sync() {
     sync::<Tree<u64, String>>();
     send::<RangeIter<'static, u64, String>>();
     send::<WriteTxn<'static, u64, String>>();
+    // Errors cross threads too, e.g. into `anyhow` or a task's result.
+    send::<ApiError>();
+    sync::<ApiError>();
 }
 
 /// A spawned task streams a scan, suspending at an `.await` after every entry,
