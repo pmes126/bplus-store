@@ -14,7 +14,7 @@ pub mod db;
 pub use crate::codec::kv::{KeyCodec, ValueCodec};
 pub use db::{Db, RangeIter, Tree, WriteTxn};
 
-pub use crate::bplustree::tree::{MAX_KEY_LEN, MIN_ORDER};
+pub use crate::bplustree::tree::{MAX_ENTRY_PAYLOAD, MAX_KEY_LEN, MIN_ORDER};
 pub use crate::tree_spec::{KeyEncodingId, TreeId};
 
 use thiserror::Error;
@@ -26,39 +26,42 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ApiError {
-    /// I/O error from the storage backend.
+    /// An I/O error from the operating system (e.g. permission denied, disk
+    /// full), with its [`kind`](std::io::Error::kind) preserved.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// Error from the B+ tree core (invariant violation, key not found, etc.).
-    #[error("tree: {0}")]
-    Tree(String),
-    /// Error during commit (CAS conflict, metadata write failure, etc.).
-    #[error("commit: {0}")]
-    Commit(String),
-    /// Error from the storage layer (page I/O, codec, etc.).
-    #[error("storage: {0}")]
-    Storage(String),
-    /// The provided key type is incompatible with the tree's pinned encoding.
+    /// No tree has this name.
+    #[error("tree {0:?} not found")]
+    TreeNotFound(String),
+    /// `create_tree` or `rename_tree` named a tree that already exists.
+    #[error("tree {0:?} already exists")]
+    TreeExists(String),
+    /// The tree was created with a key type of another encoding.
     #[error("key type incompatible with tree encoding {expected}")]
     IncompatibleKeyType {
         /// Encoding the tree was created with.
         expected: KeyEncodingId,
     },
+    /// Another process has the database open.
+    #[error("database is locked by another process")]
+    Locked,
+    /// The database was written by an incompatible build: another format
+    /// version or page size.
+    #[error("incompatible database format: {0}")]
+    IncompatibleFormat(String),
+    /// On-disk data failed validation (bad magic, checksum mismatch, a page
+    /// that cannot be decoded).
+    #[error("database corruption: {0}")]
+    Corruption(String),
     /// A value could not be decoded against its [`ValueCodec`].
     #[error("decode: {0}")]
     Decode(String),
-    /// An internal invariant was violated.
+    /// A bug: an internal invariant was violated.
     #[error("internal: {0}")]
     Internal(String),
-    /// Scan range has end before start in key order.
-    #[error("range request requires end >= start in key order")]
-    BadRangeBounds,
     /// Write transaction exceeded its retry budget.
     #[error("transaction aborted after exhausting retries")]
     TxnAborted,
-    /// `create_tree` or `rename_tree` named a tree that already exists.
-    #[error("tree {0:?} already exists")]
-    TreeExists(String),
     /// The tree was dropped; handles to it no longer work.
     #[error("tree has been dropped")]
     TreeDropped,
@@ -81,6 +84,16 @@ pub enum ApiError {
         /// Longest key accepted.
         max: usize,
     },
+    /// Key and value together are larger than a page can hold
+    /// ([`MAX_ENTRY_PAYLOAD`]); no write was
+    /// made.
+    #[error("entry too large: {len} bytes (key + value) exceeds max {max} bytes")]
+    EntryTooLarge {
+        /// Length of the key plus the value in bytes.
+        len: usize,
+        /// Largest entry accepted.
+        max: usize,
+    },
     /// `create_tree` was given an order below
     /// [`MIN_ORDER`](crate::api::MIN_ORDER).
     #[error("invalid tree order {order}: must be at least {min}")]
@@ -94,39 +107,64 @@ pub enum ApiError {
 
 impl From<crate::database::DatabaseError> for ApiError {
     fn from(e: crate::database::DatabaseError) -> Self {
+        use crate::database::DatabaseError as E;
         match e {
-            crate::database::DatabaseError::Poisoned(cause) => ApiError::Poisoned(cause),
-            crate::database::DatabaseError::TreeExists(name) => ApiError::TreeExists(name),
-            crate::database::DatabaseError::InvalidOrder { order, min } => {
-                ApiError::InvalidOrder { order, min }
-            }
-            e => ApiError::Internal(e.to_string()),
+            E::Io(e) => ApiError::Io(e),
+            E::Storage(e) => e.into(),
+            E::TreeNotFound(name) => ApiError::TreeNotFound(name),
+            E::TreeExists(name) => ApiError::TreeExists(name),
+            E::IncompatibleFormat(msg) => ApiError::IncompatibleFormat(msg),
+            E::Locked => ApiError::Locked,
+            E::Corruption(msg) => ApiError::Corruption(msg),
+            E::Poisoned(cause) => ApiError::Poisoned(cause),
+            E::InvalidOrder { order, min } => ApiError::InvalidOrder { order, min },
         }
     }
 }
 
 impl From<crate::bplustree::tree::TreeError> for ApiError {
     fn from(e: crate::bplustree::tree::TreeError) -> Self {
+        use crate::bplustree::tree::TreeError as E;
+        use crate::storage::metadata_manager::MetadataError;
         match e {
-            crate::bplustree::tree::TreeError::KeyTooLarge { key_len, max_len } => {
-                ApiError::KeyTooLarge {
-                    len: key_len,
-                    max: max_len,
-                }
-            }
-            e => ApiError::Tree(e.to_string()),
+            E::KeyTooLarge { key_len, max_len } => ApiError::KeyTooLarge {
+                len: key_len,
+                max: max_len,
+            },
+            E::EntryTooLarge {
+                key_len,
+                val_len,
+                max_len,
+            } => ApiError::EntryTooLarge {
+                len: key_len + val_len,
+                max: max_len,
+            },
+            E::Storage(e) => e.into(),
+            E::Commit(e) => e.into(),
+            E::Metadata(MetadataError::Io(e)) => ApiError::Io(e),
+            e @ (E::BadInput(_)
+            | E::Invariant(_)
+            | E::NodeNotFound(_)
+            | E::Metadata(_)
+            | E::NodeView(_)) => ApiError::Internal(e.to_string()),
         }
     }
 }
 
 impl From<crate::bplustree::tree::CommitError> for ApiError {
     fn from(e: crate::bplustree::tree::CommitError) -> Self {
-        ApiError::Commit(e.to_string())
+        match e {
+            crate::bplustree::tree::CommitError::Storage(e) => e.into(),
+            e => ApiError::Internal(e.to_string()),
+        }
     }
 }
 
 impl From<crate::storage::StorageError> for ApiError {
     fn from(e: crate::storage::StorageError) -> Self {
-        ApiError::Storage(e.to_string())
+        match e {
+            crate::storage::StorageError::Io(e) => ApiError::Io(e),
+            e => ApiError::Internal(e.to_string()),
+        }
     }
 }

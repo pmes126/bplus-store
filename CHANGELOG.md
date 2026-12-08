@@ -37,6 +37,17 @@ path to a stable 1.0.0.
   deletes of absent keys) publishes no new version and does not sync.
 - **`ApiError` is `#[non_exhaustive]` (breaking API)**: a `match` on it needs a
   wildcard arm, so later releases can add variants without breaking callers.
+- **Typed errors (breaking API).** Errors a caller can act on have their own
+  `ApiError` variants instead of strings in `Internal` or `Tree`:
+  `TreeNotFound(name)` (`open_tree`, `rename_tree`, `drop_tree`), `Locked`
+  (another process has the database open), `IncompatibleFormat` (another
+  format version or page size), `Corruption` (bad superblock magic or CRC,
+  unreadable tree metadata, a damaged manifest record), and
+  `EntryTooLarge { len, max }`. I/O errors arrive as `Io`, keeping the
+  `io::Error`. `Internal` now means a bug. Removed: `Tree`, `Commit` and
+  `Storage`, folded into these, and `BadRangeBounds`, which nothing returned;
+  a range with `end <= start` is empty. `MAX_ENTRY_PAYLOAD` is exported from
+  `api`.
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
   the last handle is dropped. A `Tree` keeps working after the `Db` is dropped.
@@ -93,6 +104,10 @@ path to a stable 1.0.0.
   (`EntryTooLarge`).
 
 ### Fixed
+- **`Db::tree` created a tree on any error from opening it**, not only when the
+  name was missing; with an incompatible key type it now returns
+  `IncompatibleKeyType` instead of trying to create. Two threads calling it for
+  one missing name both get the tree.
 - **`create_tree` and `rename_tree` onto a taken name orphaned the existing
   tree.** Both returned `Ok`; the name then opened the new (or renamed) tree,
   and the old tree's data could not be reached under any name, even after a

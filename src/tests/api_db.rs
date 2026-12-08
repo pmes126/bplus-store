@@ -289,6 +289,109 @@ fn open_tree_rejects_a_different_key_type() {
     db.open_tree::<u64, Vec<u8>>("t").unwrap();
 }
 
+/// Errors a caller can act on arrive as their own variants, not as strings.
+#[test]
+fn errors_are_typed() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, String>("t", 64).unwrap();
+
+    let err = db.open_tree::<u64, String>("nope").map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+    let err = db.drop_tree("nope").unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+    let err = db.rename_tree("nope", "x").unwrap_err();
+    assert!(
+        matches!(&err, ApiError::TreeNotFound(n) if n == "nope"),
+        "{err:?}"
+    );
+
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Locked), "{err:?}");
+
+    let big = "x".repeat(crate::api::MAX_ENTRY_PAYLOAD);
+    let err = t.put(&1, &big).unwrap_err();
+    assert!(
+        matches!(err, ApiError::EntryTooLarge { len, max }
+            if len == 8 + big.len() && max == crate::api::MAX_ENTRY_PAYLOAD),
+        "{err:?}"
+    );
+    t.put(&1, &"x".repeat(crate::api::MAX_ENTRY_PAYLOAD - 8))
+        .unwrap();
+}
+
+/// `Db::tree` creates a tree only when none has the name. It used to create
+/// on any open error, which also hides the real error.
+#[test]
+fn db_tree_creates_only_a_missing_tree() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.tree::<u64, String>("t", 64)
+        .unwrap()
+        .put(&1, &"v".to_string())
+        .unwrap();
+    let t = db.tree::<u64, String>("t", 64).unwrap();
+    assert_eq!(t.get(&1).unwrap().as_deref(), Some("v"));
+    let err = db.tree::<String, String>("t", 64).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(err, ApiError::IncompatibleKeyType { .. }),
+        "{err:?}"
+    );
+}
+
+/// A range whose end is not after its start is empty.
+#[test]
+fn reversed_range_is_empty() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, String>("t", 4).unwrap();
+    for i in 0..100u64 {
+        t.put(&i, &"v".to_string()).unwrap();
+    }
+    assert_eq!(t.range(&50, &10).unwrap().count(), 0);
+    assert_eq!(t.range(&50, &50).unwrap().count(), 0);
+    assert_eq!(t.range(&10, &50).unwrap().count(), 40);
+}
+
+/// Open tells a damaged superblock from one written by an incompatible build.
+#[test]
+fn open_reports_corruption_and_incompatible_versions_apart() {
+    use crate::database::superblock::Superblock;
+    use std::os::unix::fs::FileExt;
+    use zerocopy::AsBytes;
+
+    let dir = TempDir::new().unwrap();
+    drop(Db::open(dir.path()).unwrap());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    let mut buf = [0u8; std::mem::size_of::<Superblock>()];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    let good = *Superblock::from_bytes(&buf).unwrap();
+
+    let mut sb = good;
+    sb.version += 1;
+    file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::IncompatibleFormat(_)), "{err:?}");
+
+    file.write_all_at(good.as_bytes(), 0).unwrap();
+    file.write_all_at(&[0xFF], 20).unwrap();
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Corruption(_)), "{err:?}");
+
+    file.write_all_at(good.as_bytes(), 0).unwrap();
+    Db::open(dir.path()).unwrap();
+}
+
 #[test]
 fn len_and_is_empty() {
     let dir = TempDir::new().unwrap();
@@ -1118,7 +1221,10 @@ fn open_rejects_a_different_page_size() {
 
     rewrite_page_size(8192);
     let err = Db::open(dir.path()).err().expect("page size mismatch");
-    assert!(err.to_string().contains("page size is 8192"), "{err}");
+    assert!(
+        matches!(&err, ApiError::IncompatibleFormat(m) if m.contains("page size is 8192")),
+        "{err:?}"
+    );
 
     rewrite_page_size(4096);
     let db = Db::open(dir.path()).unwrap();
@@ -2530,7 +2636,7 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
 
     let db = Db::open(dir.path()).unwrap();
     match db.drop_tree("a") {
-        Err(crate::api::ApiError::Internal(msg)) => {
+        Err(ApiError::Corruption(msg)) => {
             assert!(msg.contains("unreadable metadata"), "{msg}")
         }
         other => panic!("expected the drop to be refused, got {other:?}"),

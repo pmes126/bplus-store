@@ -49,8 +49,6 @@ In order; the format freeze comes last.
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`,
   `KeyCodec`, `ValueCodec`. Their `Send`/`Sync` bounds are part of the API and
   already pinned by `handles_are_send_and_sync`. Open:
-  - typed variants for errors a caller can act on (`EntryTooLarge` still
-    arrives as `ApiError::Tree(String)`);
   - the codec traits' error type (`decode` returns `ApiError`), and whether
     `KeyEncodingId` needs `#[non_exhaustive]`;
   - make `codec` private: `codec::bincode` exposes the node codecs; re-export

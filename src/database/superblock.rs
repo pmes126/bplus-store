@@ -1,5 +1,6 @@
 //! Superblock and freelist snapshot helpers for the page store.
 
+use crate::database::DatabaseError;
 use crate::layout::PAGE_SIZE;
 use std::io::{self, Write};
 use std::path::Path;
@@ -166,40 +167,33 @@ impl Superblock {
 
     /// Validates the magic number, version, CRC-32C, and page size of this
     /// superblock.
-    pub fn validate(&self) -> Result<(), std::io::Error> {
+    pub fn validate(&self) -> Result<(), DatabaseError> {
         if self.magic != SUPERBLOCK_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid Superblock magic",
+            return Err(DatabaseError::Corruption(
+                "invalid superblock magic: not a bplus_store database, or damaged".into(),
             ));
         }
         if self.version != SUPERBLOCK_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Unsupported superblock version",
-            ));
+            return Err(DatabaseError::IncompatibleFormat(format!(
+                "format version {}; this build supports {SUPERBLOCK_VERSION}",
+                self.version
+            )));
         }
         let expected = self.compute_crc();
         if self.crc32c != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Superblock CRC mismatch: stored {:#010x}, computed {:#010x}",
-                    self.crc32c, expected
-                ),
-            ));
+            return Err(DatabaseError::Corruption(format!(
+                "superblock CRC mismatch: stored {:#010x}, computed {:#010x}",
+                self.crc32c, expected
+            )));
         }
         // After the CRC check, so a damaged field reports as corruption. Pages
         // are read with this build's size; a database made with another size
         // would be misread page by page.
         if self.page_size != PAGE_SIZE as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "database page size is {} bytes; this build supports {PAGE_SIZE}",
-                    self.page_size
-                ),
-            ));
+            return Err(DatabaseError::IncompatibleFormat(format!(
+                "database page size is {} bytes; this build supports {PAGE_SIZE}",
+                self.page_size
+            )));
         }
         Ok(())
     }

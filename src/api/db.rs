@@ -14,7 +14,7 @@ use crate::bplustree::transaction::{TxnStatus, WriteTransaction};
 use crate::bplustree::tree::{CommitError, SharedBPlusTree, TreeError};
 use crate::codec::kv::{KeyCodec, ValueCodec};
 use crate::database::gate::{WriteGate, WriteGuard};
-use crate::database::{self, Database};
+use crate::database::{self, Database, DatabaseError};
 use crate::keyfmt::KeyFormat;
 use crate::keyfmt::raw::RawFormat;
 use crate::storage::file_page_storage::FilePageStorage;
@@ -99,16 +99,24 @@ impl Db {
         })
     }
 
-    /// Opens an existing tree, or creates one with the given `order` if it
-    /// does not exist yet.
+    /// Opens an existing tree, or creates one with the given `order` if no
+    /// tree has this name. Any other error from opening (e.g. an incompatible
+    /// key type, corruption) is returned; it never creates a tree in place of
+    /// one that exists.
     pub fn tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
         V: ValueCodec,
     {
-        match self.open_tree(name) {
-            Ok(t) => Ok(t),
-            Err(_) => self.create_tree(name, order),
+        loop {
+            match self.open_tree(name) {
+                Err(ApiError::TreeNotFound(_)) => match self.create_tree(name, order) {
+                    // Created by another thread since the open: open it.
+                    Err(ApiError::TreeExists(_)) => continue,
+                    created => return created,
+                },
+                opened => return opened,
+            }
         }
     }
 
@@ -120,7 +128,9 @@ impl Db {
     /// tree is named `new_name`; renaming a tree to its own name does nothing.
     pub fn rename_tree(&self, old_name: &str, new_name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(old_name)?;
-        Ok(self.database.rename_tree(&meta.id, new_name)?)
+        self.database
+            .rename_tree(&meta.id, new_name)
+            .map_err(|e| with_tree_name(e, old_name))
     }
 
     /// Stops the database (fail-stop), for a client that hit an unrecoverable
@@ -142,7 +152,9 @@ impl Db {
     /// [`open_tree`](Self::open_tree) with `name` will fail.
     pub fn drop_tree(&self, name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(name)?;
-        Ok(self.database.drop_tree(&meta.id)?)
+        self.database
+            .drop_tree(&meta.id)
+            .map_err(|e| with_tree_name(e, name))
     }
 
     /// Returns the names of all trees currently in the catalog.
@@ -401,6 +413,16 @@ where
     pub fn commit(self) -> Result<(), ApiError> {
         let _write = self.tree.begin_write()?;
         self.tree.commit(self.inner).map(|_| ())
+    }
+}
+
+/// Converts `e`, naming the tree in a not-found error: the database layer
+/// looks trees up by id, and finds none only if the tree was dropped after the
+/// caller resolved its name.
+fn with_tree_name(e: DatabaseError, name: &str) -> ApiError {
+    match e {
+        DatabaseError::TreeNotFound(_) => ApiError::TreeNotFound(name.to_string()),
+        e => e.into(),
     }
 }
 

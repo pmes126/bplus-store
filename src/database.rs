@@ -50,15 +50,16 @@ pub enum DatabaseError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
-    #[error("metadata error: {0}")]
-    Metadata(String),
-    #[error("not found: {0}")]
-    NotFound(String),
+    /// No tree has this name.
+    #[error("tree {0:?} not found")]
+    TreeNotFound(String),
     /// `create_tree` or `rename_tree` named a tree that already exists.
     #[error("tree {0:?} already exists")]
     TreeExists(String),
-    #[error("version mismatch: {0}")]
-    VersionMismatch(String),
+    /// The database was written by an incompatible build (format version or
+    /// page size).
+    #[error("incompatible database format: {0}")]
+    IncompatibleFormat(String),
     #[error("database is locked by another process")]
     Locked,
     #[error("database corruption: {0}")]
@@ -173,13 +174,13 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             meta_a,
             &init_meta,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
         MetadataManager::commit_metadata_with_object(
             self.meta_storage.as_ref(),
             meta_b,
             &init_meta,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
 
         // Append manifest record.
         let rec = ManifestRec::CreateTree {
@@ -216,7 +217,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         cat.metas
             .get(&id)
             .cloned()
-            .ok_or_else(|| DatabaseError::NotFound("tree not found after create".into()))
+            .ok_or_else(|| DatabaseError::TreeNotFound(name.to_string()))
     }
 
     /// Looks up a tree by name and returns its catalog metadata.
@@ -224,7 +225,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         let cat = self.catalog.read().unwrap();
         cat.get_by_name(name)
             .cloned()
-            .ok_or_else(|| DatabaseError::NotFound(format!("tree {name:?} not found")))
+            .ok_or_else(|| DatabaseError::TreeNotFound(name.to_string()))
     }
 
     /// Returns the live, shared state of a tree in the catalog, opening it on
@@ -249,7 +250,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .metas
             .contains_key(&tree_meta.id)
         {
-            return Err(DatabaseError::NotFound("tree not found".into()));
+            return Err(DatabaseError::TreeNotFound(tree_meta.name.clone()));
         }
 
         let (meta, active_slot) = MetadataManager::read_active_meta_and_slot(
@@ -257,7 +258,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             tree_meta.meta_a,
             tree_meta.meta_b,
         )
-        .map_err(|e| DatabaseError::Metadata(e.to_string()))?;
+        .map_err(metadata_error)?;
 
         let bpt = BPlusTree::open(
             Arc::clone(&self.node_storage),
@@ -468,7 +469,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         {
             let cat = self.catalog.read().unwrap();
             let Some(meta) = cat.metas.get(id) else {
-                return Err(DatabaseError::NotFound("tree not found".into()));
+                return Err(DatabaseError::TreeNotFound(format!("id {id}")));
             };
             if meta.name == new_name {
                 return Ok(());
@@ -511,7 +512,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             cat.metas
                 .get(id)
                 .cloned()
-                .ok_or_else(|| DatabaseError::NotFound("tree not found".into()))?
+                .ok_or_else(|| DatabaseError::TreeNotFound(format!("id {id}")))?
         };
 
         // Dropping frees every page reachable from the tree's committed root, and
@@ -645,7 +646,7 @@ fn read_superblock<S: PageStorage>(storage: &S) -> Result<Superblock, DatabaseEr
             .expect("superblock size fits in page"),
     )
     .map_err(DatabaseError::Io)?;
-    sb.validate().map_err(DatabaseError::Io)?;
+    sb.validate()?;
     Ok(*sb)
 }
 
@@ -1055,11 +1056,24 @@ fn data_file_pages(data_path: &Path) -> Result<u64, DatabaseError> {
 fn replay_manifest(reader: &mut ManifestReader) -> Result<(Catalog, u64), DatabaseError> {
     let mut catalog = Catalog::new();
     let mut last_seq = 0u64;
-    while let Some(rec) = reader.read_next()? {
+    while let Some(rec) = reader.read_next().map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => DatabaseError::Corruption(format!("manifest: {e}")),
+        _ => DatabaseError::Io(e),
+    })? {
         last_seq = seq_of(&rec);
         catalog.replay_record(&rec);
     }
     Ok((catalog, last_seq))
+}
+
+/// A failed metadata read or write: I/O errors stay I/O errors, the rest
+/// (checksum mismatch, undecodable page) are corruption.
+fn metadata_error(e: crate::storage::metadata_manager::MetadataError) -> DatabaseError {
+    use crate::storage::metadata_manager::MetadataError;
+    match e {
+        MetadataError::Io(e) => DatabaseError::Io(e),
+        e => DatabaseError::Corruption(format!("tree metadata: {e}")),
+    }
 }
 
 fn seq_of(rec: &ManifestRec) -> u64 {
@@ -1081,16 +1095,16 @@ fn collect_tree_pages<S: PageStorage + Send + Sync + 'static>(
     while let Some(node_id) = stack.pop() {
         let node = node_storage
             .read_node_view(node_id)?
-            .ok_or_else(|| DatabaseError::NotFound(format!("node {node_id} not found")))?;
+            .ok_or_else(|| DatabaseError::Corruption(format!("node {node_id} not found")))?;
         pages.push(node_id);
 
         if node.is_internal() {
             let n_children = node.children_len().map_err(|e| {
-                DatabaseError::Metadata(format!("failed to read children count: {e}"))
+                DatabaseError::Corruption(format!("failed to read children count: {e}"))
             })?;
             for i in 0..n_children {
                 let child_id = node.child_ptr_at(i).map_err(|e| {
-                    DatabaseError::Metadata(format!("failed to read child pointer: {e}"))
+                    DatabaseError::Corruption(format!("failed to read child pointer: {e}"))
                 })?;
                 stack.push(child_id);
             }
