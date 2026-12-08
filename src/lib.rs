@@ -2,7 +2,8 @@
 #![allow(elided_lifetimes_in_paths)]
 
 pub mod api;
-pub mod codec;
+#[allow(dead_code)]
+pub(crate) mod codec;
 pub(crate) mod tree_spec;
 
 #[allow(dead_code)]

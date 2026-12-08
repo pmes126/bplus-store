@@ -372,7 +372,10 @@ where
         Ok(self.inner.is_empty()?)
     }
 
-    /// Returns the current height of the tree (1 = single leaf).
+    /// Returns the current height of the tree (1 = single leaf); for tests and
+    /// benchmarks only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub fn height(&self) -> u64 {
         self.inner.get_height()
     }

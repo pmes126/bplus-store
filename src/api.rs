@@ -15,7 +15,7 @@ pub use crate::codec::kv::{DecodeError, KeyCodec, ValueCodec};
 pub use db::{Db, RangeIter, Tree, WriteTxn};
 
 pub use crate::bplustree::tree::{MAX_ENTRY_PAYLOAD, MAX_KEY_LEN, MIN_ORDER};
-pub use crate::tree_spec::{KeyEncodingId, TreeId};
+pub use crate::tree_spec::KeyEncodingId;
 
 use thiserror::Error;
 

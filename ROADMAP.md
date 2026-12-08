@@ -51,11 +51,6 @@ In order; the format freeze comes last.
   already pinned by `handles_are_send_and_sync`. Open:
   - whether `KeyEncodingId` needs `#[non_exhaustive]`, and which id a user
     `KeyCodec` should declare (today it must claim a built-in one);
-  - whether `encode` should be fallible (a serializer that can fail must
-    panic);
-  - make `codec` private: `codec::bincode` exposes the node codecs; re-export
-    only `KeyCodec`/`ValueCodec` through `api`;
-  - drop the unused `TreeId` re-export and `Tree::height`;
   - `cargo-semver-checks` in CI from 1.0.
 - [ ] **Format freeze with compatibility tests**: golden-bytes tests per on-disk
   structure (pinning field order, sizes, byte order, checksum algorithm and

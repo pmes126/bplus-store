@@ -106,6 +106,12 @@ path to a stable 1.0.0.
   unchanged.
 
 ### Removed
+- **Internal items from the public API (breaking API).** The `codec` module is
+  private: its node codecs (`codec::bincode`) and buffer-level codec traits
+  were reachable from outside. `KeyCodec`, `ValueCodec` and `DecodeError` are
+  exported from `api`. Also removed: the `TreeId` re-export (no public
+  function takes or returns one) and `Tree::height` (now only with the
+  `testing` feature, for benchmarks).
 - **`KeyLimits` (breaking API).** It was written to the manifest but never
   enforced, and no public API accepted it; oversized entries are still rejected
   (`EntryTooLarge`).

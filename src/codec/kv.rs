@@ -74,8 +74,12 @@ pub trait KeyCodec: Sized {
 }
 
 /// Encode/decode a typed value as opaque bytes.
+///
+/// `encode` cannot fail. If serializing your type can (a validating
+/// `Serialize` impl, a codec that encrypts), serialize it before the write
+/// and store the bytes in a `Tree<K, Vec<u8>>`, handling the error yourself.
 pub trait ValueCodec: Sized {
-    /// Encode a value into bytes.
+    /// Encode a value into bytes. Must not fail; see the trait docs.
     fn encode(&self) -> Vec<u8>;
 
     /// Decode a value from bytes.
