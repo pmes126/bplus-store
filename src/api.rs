@@ -20,7 +20,11 @@ pub use crate::tree_spec::{KeyEncodingId, TreeId};
 use thiserror::Error;
 
 /// Errors returned by the embedded API.
+///
+/// Non-exhaustive: later releases may add variants, so a `match` on it needs a
+/// wildcard arm.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ApiError {
     /// I/O error from the storage backend.
     #[error(transparent)]

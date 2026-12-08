@@ -139,6 +139,28 @@ fn commit_failure_should_reclaim_nodes() {
     );
 }
 
+/// A transaction that changes nothing (here, deletes of absent keys) commits
+/// without publishing a new version.
+#[test]
+fn deleting_only_absent_keys_publishes_nothing() {
+    use crate::bplustree::transaction::TxnStatus;
+    let dir = TempDir::new().unwrap();
+    let tree = common::make_tree(&dir, 16).expect("create tree");
+    let mut trx = WriteTransaction::new(tree.clone());
+    trx.insert(k(1), b"v");
+    trx.commit(&tree).unwrap();
+    let word_before = tree.base_word();
+
+    let mut trx = WriteTransaction::new(tree.clone());
+    trx.delete(k(2));
+    trx.delete(k(3));
+    let status = trx.commit(&tree).unwrap();
+
+    assert!(matches!(status, TxnStatus::Committed { deleted: 0 }));
+    assert_eq!(tree.base_word(), word_before, "a new version was published");
+    assert_eq!(tree.search(k(1)).unwrap().as_deref(), Some(&b"v"[..]));
+}
+
 #[test]
 fn noop_tx_commit_no_side_effects() {
     let dir = TempDir::new().unwrap();

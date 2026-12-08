@@ -23,8 +23,9 @@ impl<K: AsRef<[u8]>, V> WriteOp<K, V> {
 
 /// Indicates whether a transaction committed successfully or was aborted.
 pub enum TxnStatus {
-    /// Transaction was committed.
-    Committed,
+    /// Transaction was committed. `deleted` counts the staged deletes whose
+    /// key was present; a delete of an absent key changes nothing.
+    Committed { deleted: usize },
     /// Transaction was aborted after exceeding the maximum retry count.
     Aborted,
 }
@@ -86,6 +87,7 @@ impl WriteTransaction {
             // commit's epoch advance + reclamation pass is not blocked by our pin.
             let staged_update;
             let base_version;
+            let mut deleted = 0;
             staged_nodes.clear();
             reclaimed_nodes_local.clear();
 
@@ -116,8 +118,12 @@ impl WriteTransaction {
                             });
                         }
                         WriteOp::Delete(k) => {
-                            let wr =
-                                tree.delete_with_root_tracked(k, current_root, &mut tracker)?;
+                            let Some(wr) =
+                                tree.delete_with_root_tracked(k, current_root, &mut tracker)?
+                            else {
+                                continue;
+                            };
+                            deleted += 1;
                             reclaimed_nodes_local.extend(wr.reclaimed_nodes);
                             staged_nodes.extend(wr.staged_nodes);
                             current_root = wr.new_root_id;
@@ -129,11 +135,15 @@ impl WriteTransaction {
                     }
                 }
 
-                // No ops were applied; commit a no-op to keep the flow consistent.
-                staged_update = staged.unwrap_or_else(|| StagedMetadata {
-                    root_id: base.root_node_id(),
-                    height: base.height(),
-                });
+                // Nothing changed (no operations, or only deletes of absent
+                // keys): there is nothing to publish or make durable. The
+                // replay read one committed version under the pin, so the
+                // result is that version's.
+                let Some(staged) = staged else {
+                    self.changes.clear();
+                    return Ok(TxnStatus::Committed { deleted: 0 });
+                };
+                staged_update = staged;
             } // _guard dropped here — epoch unpinned before commit
 
             let res = tree.try_commit(&base_version, staged_update);
@@ -154,7 +164,7 @@ impl WriteTransaction {
                     .add_reclaim_candidates(epoch_mgr.current(), reclaimed_nodes_local.drain(..));
                 tree.reclaim_deferred()?;
                 self.changes.clear();
-                return Ok(TxnStatus::Committed);
+                return Ok(TxnStatus::Committed { deleted });
             } else {
                 // CAS conflict: discard speculative nodes, then retry on the new base.
                 // These pages were never published so no reader can reference them since global

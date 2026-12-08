@@ -30,6 +30,13 @@ path to a stable 1.0.0.
   `ApiError::InvalidOrder`. Both constants are exported from `api`.
 
 ### Changed
+- **`Tree::delete` returns `Result<bool>` (breaking API)**: whether the key was
+  present. Deleting an absent key is no longer an error, and in a `WriteTxn` it
+  no longer fails the whole transaction: the delete does nothing and the other
+  operations commit. A transaction that changes nothing (no operations, or only
+  deletes of absent keys) publishes no new version and does not sync.
+- **`ApiError` is `#[non_exhaustive]` (breaking API)**: a `match` on it needs a
+  wildcard arm, so later releases can add variants without breaking callers.
 - **Lifecycle (breaking API).** `Db` and every `Tree` share the open database;
   it closes, writing the freelist snapshot and releasing the file lock, when
   the last handle is dropped. A `Tree` keeps working after the `Db` is dropped.

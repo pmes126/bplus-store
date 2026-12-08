@@ -153,12 +153,33 @@ fn delete_removes_key() {
 }
 
 #[test]
-fn delete_missing_key_returns_error() {
+fn delete_reports_whether_the_key_was_present() {
     let dir = TempDir::new().unwrap();
     let db = Db::open(dir.path()).unwrap();
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
-    let result = tree.delete(&999);
-    assert!(result.is_err(), "delete of non-existent key should fail");
+    assert!(!tree.delete(&999).unwrap(), "absent key");
+    tree.put(&1, &"v".to_string()).unwrap();
+    assert!(tree.delete(&1).unwrap(), "present key");
+    assert!(!tree.delete(&1).unwrap(), "already deleted");
+    assert_eq!(tree.get(&1).unwrap(), None);
+}
+
+/// A delete of an absent key inside a transaction does nothing; the
+/// transaction's other operations still commit.
+#[test]
+fn txn_delete_of_an_absent_key_is_a_no_op() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let tree = db.create_tree::<u64, String>("t", 64).unwrap();
+    tree.put(&1, &"a".to_string()).unwrap();
+    let mut txn = tree.txn();
+    txn.delete(&999);
+    txn.delete(&1);
+    txn.insert(&2, &"b".to_string());
+    txn.commit().unwrap();
+    assert_eq!(tree.get(&1).unwrap(), None);
+    assert_eq!(tree.get(&2).unwrap().as_deref(), Some("b"));
+    assert_eq!(tree.len().unwrap(), 1);
 }
 
 #[test]

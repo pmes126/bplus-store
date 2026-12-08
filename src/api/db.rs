@@ -247,11 +247,12 @@ where
         }
     }
 
-    /// Commits `txn`. A commit that published its root but could not make it
-    /// durable poisons the database (fail-stop).
-    fn commit(&self, mut txn: WriteTransaction) -> Result<(), ApiError> {
+    /// Commits `txn`, returning how many of its deletes removed a key. A commit
+    /// that published its root but could not make it durable poisons the
+    /// database (fail-stop).
+    fn commit(&self, mut txn: WriteTransaction) -> Result<usize, ApiError> {
         match txn.commit(&self.inner) {
-            Ok(TxnStatus::Committed) => Ok(()),
+            Ok(TxnStatus::Committed { deleted }) => Ok(deleted),
             Ok(TxnStatus::Aborted) => Err(ApiError::TxnAborted),
             Err(TreeError::Commit(CommitError::NotDurable(cause))) => {
                 self.database.poison(cause);
@@ -267,7 +268,7 @@ where
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.insert(key.encode(), value.encode());
-        self.commit(txn)
+        self.commit(txn).map(|_| ())
     }
 
     /// Returns the value for `key`, or `None` if the key is absent.
@@ -287,12 +288,13 @@ where
         Ok(self.inner.contains_key(kb)?)
     }
 
-    /// Deletes the value for `key`. Returns an error if the key is not found.
-    pub fn delete(&self, key: &K) -> Result<(), ApiError> {
+    /// Deletes the value for `key`. Returns whether the key was present; deleting
+    /// an absent key is not an error and writes nothing.
+    pub fn delete(&self, key: &K) -> Result<bool, ApiError> {
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
         txn.delete(key.encode());
-        self.commit(txn)
+        Ok(self.commit(txn)? > 0)
     }
 
     /// Starts a batched write transaction.
@@ -377,7 +379,8 @@ where
         self.inner.insert(key.encode(), value.encode());
     }
 
-    /// Stages a delete of `key`.
+    /// Stages a delete of `key`. If the key is absent when the transaction
+    /// commits, the delete does nothing.
     pub fn delete(&mut self, key: &K) {
         self.inner.delete(key.encode());
     }
@@ -386,7 +389,7 @@ where
     /// the retry budget is exhausted.
     pub fn commit(self) -> Result<(), ApiError> {
         let _write = self.tree.begin_write()?;
-        self.tree.commit(self.inner)
+        self.tree.commit(self.inner).map(|_| ())
     }
 }
 

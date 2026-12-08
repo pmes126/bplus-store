@@ -107,13 +107,17 @@ replaced by later commits cannot be reused, so a scan held open for a long time 
 (open or create), `rename_tree`, `drop_tree`, `list_trees`, `format_version`, `poison`,
 `close`.
 
-**`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (errors if the key is absent),
+**`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (returns whether the key was present),
 `txn`, `range(start, end)` (half-open), `range_from(start)`, `len` (counts the leaves,
 O(n)), `is_empty`, `height`.
 
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
-the tree's state at commit time. Commit retries up to 10 times on conflict, then returns
-`ApiError::TxnAborted`.
+the tree's state at commit time; a `delete` of a key absent then does nothing. Commit
+retries up to 10 times on conflict, then returns `ApiError::TxnAborted`. A transaction
+that changes nothing writes nothing.
+
+**`ApiError`** is `#[non_exhaustive]`: later releases may add variants, so a `match` on it
+needs a wildcard arm.
 
 **Handles.** Every handle to a tree (each `open_tree` or `create_tree` result) shares one
 committed root, so handles see each other's writes and their commits conflict and retry

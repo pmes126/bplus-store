@@ -46,10 +46,17 @@ releases will not break.
 
 In order; the format freeze comes last.
 
-- [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`
-  (consider `#[non_exhaustive]`), and the `KeyCodec`/`ValueCodec` error type.
-  Their `Send`/`Sync` bounds are part of the API and already pinned by
-  `handles_are_send_and_sync`.
+- [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`,
+  `KeyCodec`, `ValueCodec`. Their `Send`/`Sync` bounds are part of the API and
+  already pinned by `handles_are_send_and_sync`. Open:
+  - typed variants for errors a caller can act on (`EntryTooLarge` still
+    arrives as `ApiError::Tree(String)`);
+  - the codec traits' error type (`decode` returns `ApiError`), and whether
+    `KeyEncodingId` needs `#[non_exhaustive]`;
+  - make `codec` private: `codec::bincode` exposes the node codecs; re-export
+    only `KeyCodec`/`ValueCodec` through `api`;
+  - drop the unused `TreeId` re-export and `Tree::height`;
+  - `cargo-semver-checks` in CI from 1.0.
 - [ ] **Format freeze with compatibility tests**: golden-bytes tests per on-disk
   structure (pinning field order, sizes, byte order, checksum algorithm and
   coverage), and a committed 1.0 database that every later release must open.

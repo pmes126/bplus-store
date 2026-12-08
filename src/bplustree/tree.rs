@@ -369,17 +369,16 @@ where
     }
 
     /// Deletes a key starting from `root_id`, using a caller-owned tracker.
+    /// Returns `None`, changing nothing, if the key is absent.
     pub fn delete_with_root_tracked<K: AsRef<[u8]>>(
         &self,
         key: &K,
         root_id: NodeId,
         collector: &mut TransactionTracker,
-    ) -> Result<WriteResult, TreeError> {
+    ) -> Result<Option<WriteResult>, TreeError> {
         let delete_res = self.inner.delete_inner(key, root_id, collector)?;
         let DeleteResult::Deleted(new_root_id) = delete_res else {
-            return Err(TreeError::NodeNotFound(
-                "key not found for deletion".to_string(),
-            ));
+            return Ok(None);
         };
         let write_res = WriteResult {
             new_root_id,
@@ -387,7 +386,7 @@ where
             staged_nodes: std::mem::take(&mut collector.added),
             new_height: collector.staged_height.unwrap_or(self.inner.get_height()),
         };
-        Ok(write_res)
+        Ok(Some(write_res))
     }
 
     /// Searches for a key using the current committed root.
@@ -494,7 +493,8 @@ where
         root_id: NodeId,
     ) -> Result<WriteResult, TreeError> {
         let mut collector = TransactionTracker::new();
-        self.delete_with_root_tracked(key, root_id, &mut collector)
+        self.delete_with_root_tracked(key, root_id, &mut collector)?
+            .ok_or_else(|| TreeError::NodeNotFound("key not found for deletion".to_string()))
     }
 
     #[cfg(test)]
