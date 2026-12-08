@@ -11,7 +11,7 @@
 
 pub mod db;
 
-pub use crate::codec::kv::{KeyCodec, ValueCodec};
+pub use crate::codec::kv::{DecodeError, KeyCodec, ValueCodec};
 pub use db::{Db, RangeIter, Tree, WriteTxn};
 
 pub use crate::bplustree::tree::{MAX_ENTRY_PAYLOAD, MAX_KEY_LEN, MIN_ORDER};
@@ -53,9 +53,10 @@ pub enum ApiError {
     /// that cannot be decoded).
     #[error("database corruption: {0}")]
     Corruption(String),
-    /// A value could not be decoded against its [`ValueCodec`].
-    #[error("decode: {0}")]
-    Decode(String),
+    /// Stored bytes could not be decoded by the key's [`KeyCodec`] or the
+    /// value's [`ValueCodec`]. Carries the codec's error.
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
     /// A bug: an internal invariant was violated.
     #[error("internal: {0}")]
     Internal(String),

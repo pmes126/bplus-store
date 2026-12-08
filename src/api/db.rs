@@ -460,11 +460,11 @@ where
         };
         let key = match K::decode(&key_bytes) {
             Ok(k) => k,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Err(e.into())),
         };
         let value = match V::decode(&val_bytes) {
             Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Err(e.into())),
         };
         Some(Ok((key, value)))
     }

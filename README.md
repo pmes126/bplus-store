@@ -119,6 +119,12 @@ the tree's state at commit time; a `delete` of a key absent then does nothing. C
 retries up to 10 times on conflict, then returns `ApiError::TxnAborted`. A transaction
 that changes nothing writes nothing.
 
+**Codecs.** Keys and values are stored through `KeyCodec` and `ValueCodec`, implemented
+for `u64`, `i64`, `String`, and `Vec<u8>`; implement `ValueCodec` for your own value types.
+`decode` returns `DecodeError`, which wraps the codec's own error
+(`DecodeError::new(e)`); callers receive it as `ApiError::Decode` and can recover the
+original with `get_ref().downcast_ref::<E>()`.
+
 **`ApiError`** is `#[non_exhaustive]`: later releases may add variants, so a `match` on it
 needs a wildcard arm. Errors a caller can act on have their own variants: `TreeNotFound`,
 `TreeExists`, `IncompatibleKeyType`, `Locked`, `IncompatibleFormat` (another format version

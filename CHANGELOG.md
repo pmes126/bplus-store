@@ -37,6 +37,13 @@ path to a stable 1.0.0.
   deletes of absent keys) publishes no new version and does not sync.
 - **`ApiError` is `#[non_exhaustive]` (breaking API)**: a `match` on it needs a
   wildcard arm, so later releases can add variants without breaking callers.
+- **Codec `decode` returns `DecodeError` (breaking API)** instead of
+  `ApiError`. `DecodeError` wraps the codec's own error (`DecodeError::new`
+  takes any error or a message), and callers recover it from
+  `ApiError::Decode(DecodeError)` with `get_ref().downcast_ref()`. Previously a
+  codec stringified its error into `ApiError::Decode(String)` and could return
+  any `ApiError`, which reads passed through unchanged. `ApiError` being
+  `Send + Sync` is now pinned by `handles_are_send_and_sync`.
 - **Typed errors (breaking API).** Errors a caller can act on have their own
   `ApiError` variants instead of strings in `Internal` or `Tree`:
   `TreeNotFound(name)` (`open_tree`, `rename_tree`, `drop_tree`), `Locked`

@@ -547,6 +547,11 @@ searches it: O(n) per search, dominated by that pass. Hot paths use a stack scra
 
 Codecs must preserve order: search and range scans compare bytes.
 
+`decode` on both traits returns `DecodeError`, a box around the codec's own error (like
+`io::Error`), not `ApiError`: a codec can only report a decode failure. It is transparent:
+`ApiError::Decode` displays `decode: ` and the codec's message, and the chain continues
+with that error's own source.
+
 ---
 
 ## Open, recovery, and close

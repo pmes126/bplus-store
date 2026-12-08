@@ -392,6 +392,84 @@ fn open_reports_corruption_and_incompatible_versions_apart() {
     Db::open(dir.path()).unwrap();
 }
 
+/// A user codec returns its own error from `decode`; callers get it back
+/// from `ApiError::Decode` intact, by downcasting, from `get` and from scans.
+#[test]
+fn a_codec_error_reaches_the_caller_intact() {
+    use crate::api::{DecodeError, ValueCodec};
+    use std::error::Error;
+
+    #[derive(Debug, PartialEq)]
+    struct BadVersion(u8);
+    impl std::fmt::Display for BadVersion {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "unknown record version {}", self.0)
+        }
+    }
+    impl Error for BadVersion {}
+
+    /// A record with a version byte: only version 1 decodes.
+    struct Record(Vec<u8>);
+    impl ValueCodec for Record {
+        fn encode(&self) -> Vec<u8> {
+            self.0.clone()
+        }
+        fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+            match bytes.first() {
+                Some(1) => Ok(Record(bytes.to_vec())),
+                Some(&v) => Err(DecodeError::new(BadVersion(v))),
+                None => Err(DecodeError::new("empty record")),
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Record>("t", 64).unwrap();
+    t.put(&1, &Record(vec![1, 10])).unwrap();
+    t.put(&2, &Record(vec![7, 20])).unwrap();
+    t.put(&3, &Record(vec![])).unwrap();
+
+    assert!(t.get(&1).unwrap().is_some());
+    let check = |err: ApiError, expected: Option<BadVersion>| {
+        let ApiError::Decode(e) = &err else {
+            panic!("expected Decode, got {err:?}")
+        };
+        assert_eq!(e.get_ref().downcast_ref::<BadVersion>(), expected.as_ref());
+        // The message appears once: not repeated by a source in the chain.
+        assert!(err.source().is_none());
+    };
+    assert_eq!(
+        t.get(&2).map(|_| ()).unwrap_err().to_string(),
+        "decode: unknown record version 7"
+    );
+    check(t.get(&2).map(|_| ()).unwrap_err(), Some(BadVersion(7)));
+    let err = t.get(&3).map(|_| ()).unwrap_err();
+    assert_eq!(err.to_string(), "decode: empty record");
+    check(err, None);
+
+    let mut scan = t.range_from(&0).unwrap();
+    assert!(scan.next().unwrap().is_ok());
+    check(
+        scan.next().unwrap().map(|_| ()).unwrap_err(),
+        Some(BadVersion(7)),
+    );
+}
+
+/// A built-in codec reports bytes it cannot decode as `ApiError::Decode`.
+#[test]
+fn builtin_codecs_report_undecodable_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create_tree::<u64, Vec<u8>>("t", 64)
+        .unwrap()
+        .put(&1, &vec![0xFF, 0xFE])
+        .unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let err = t.get(&1).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ApiError::Decode(_)), "{err:?}");
+}
+
 #[test]
 fn len_and_is_empty() {
     let dir = TempDir::new().unwrap();
@@ -2674,6 +2752,9 @@ fn handles_are_send_and_sync() {
     sync::<Tree<u64, String>>();
     send::<RangeIter<'static, u64, String>>();
     send::<WriteTxn<'static, u64, String>>();
+    // Errors cross threads too, e.g. into `anyhow` or a task's result.
+    send::<ApiError>();
+    sync::<ApiError>();
 }
 
 /// A spawned task streams a scan, suspending at an `.await` after every entry,
