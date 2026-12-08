@@ -44,6 +44,12 @@ path to a stable 1.0.0.
   codec stringified its error into `ApiError::Decode(String)` and could return
   any `ApiError`, which reads passed through unchanged. `ApiError` being
   `Send + Sync` is now pinned by `handles_are_send_and_sync`.
+- **`KeyCodec` is sealed (breaking API)**: only `u64`, `i64`, `String` and
+  `Vec<u8>` implement it. A user implementation had to claim one of the
+  built-in `KeyEncodingId`s, so `open_tree` could not tell two such codecs
+  apart, and an encoding that does not preserve order breaks scans. Other key
+  types can be encoded to an order-preserving `Vec<u8>`. `KeyEncodingId` is
+  `#[non_exhaustive]`, so key types can be added later.
 - **Typed errors (breaking API).** Errors a caller can act on have their own
   `ApiError` variants instead of strings in `Internal` or `Tree`:
   `TreeNotFound(name)` (`open_tree`, `rename_tree`, `drop_tree`), `Locked`

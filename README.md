@@ -121,6 +121,9 @@ that changes nothing writes nothing.
 
 **Codecs.** Keys and values are stored through `KeyCodec` and `ValueCodec`, implemented
 for `u64`, `i64`, `String`, and `Vec<u8>`; implement `ValueCodec` for your own value types.
+`KeyCodec` is sealed: keys are compared as encoded bytes, so each key encoding must
+preserve order and is recorded with the tree. For another key type, encode it to an
+order-preserving `Vec<u8>` yourself. `KeyEncodingId` is `#[non_exhaustive]`.
 `decode` returns `DecodeError`, which wraps the codec's own error
 (`DecodeError::new(e)`); callers receive it as `ApiError::Decode` and can recover the
 original with `get_ref().downcast_ref::<E>()`. `encode` cannot fail: if serializing a

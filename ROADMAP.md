@@ -48,10 +48,8 @@ In order; the format freeze comes last.
 
 - [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`,
   `KeyCodec`, `ValueCodec`. Their `Send`/`Sync` bounds are part of the API and
-  already pinned by `handles_are_send_and_sync`. Open:
-  - whether `KeyEncodingId` needs `#[non_exhaustive]`, and which id a user
-    `KeyCodec` should declare (today it must claim a built-in one);
-  - `cargo-semver-checks` in CI from 1.0.
+  already pinned by `handles_are_send_and_sync`. Open: `cargo-semver-checks`
+  in CI from 1.0.
 - [ ] **Format freeze with compatibility tests**: golden-bytes tests per on-disk
   structure (pinning field order, sizes, byte order, checksum algorithm and
   coverage), and a committed 1.0 database that every later release must open.

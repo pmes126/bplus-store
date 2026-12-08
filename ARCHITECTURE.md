@@ -545,7 +545,10 @@ searches it: O(n) per search, dominated by that pass. Hot paths use a stack scra
 | `Utf8` | UTF-8 bytes |
 | `RawBytes` | unchanged |
 
-Codecs must preserve order: search and range scans compare bytes.
+Codecs must preserve order: search and range scans compare bytes. `KeyCodec` is sealed
+(a private supertrait implemented for the four types above), so every key encoding is one
+of these, and the `KeyEncodingId` a tree records identifies its key type exactly.
+`ValueCodec` is open.
 
 `decode` on both traits returns `DecodeError`, a box around the codec's own error (like
 `io::Error`), not `ApiError`: a codec can only report a decode failure. It is transparent:

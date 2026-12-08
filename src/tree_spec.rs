@@ -9,8 +9,12 @@
 use std::{fmt, str::FromStr};
 
 /// Wire encoding used to compare and serialize keys in a B+ tree.
+///
+/// Non-exhaustive: later releases may add key types, each with its own
+/// encoding.
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyEncodingId {
     /// Big-endian unsigned 64-bit integer.
     BeU64 = 0,

@@ -61,8 +61,39 @@ impl Error for DecodeError {
     }
 }
 
+/// Keeps [`KeyCodec`] implementable only inside this crate.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u64 {}
+    impl Sealed for i64 {}
+    impl Sealed for String {}
+    impl Sealed for Vec<u8> {}
+}
+
 /// Encode/decode a typed key as order-preserving bytes.
-pub trait KeyCodec: Sized {
+///
+/// Implemented for `u64`, `i64`, `String`, and `Vec<u8>`, and sealed: it
+/// cannot be implemented outside this crate. Scans compare encoded keys as
+/// bytes, so an encoding must preserve the type's order, which is easy to get
+/// wrong; and each encoding has its own [`KeyEncodingId`], recorded with the
+/// tree, which `open_tree` checks. For other key types, encode them to an
+/// order-preserving `Vec<u8>` yourself.
+///
+/// ```compile_fail
+/// use bplus_store::api::{DecodeError, KeyCodec, KeyEncodingId};
+///
+/// struct MyKey(u32);
+/// impl KeyCodec for MyKey {
+///     const ENCODING: KeyEncodingId = KeyEncodingId::RawBytes;
+///     fn encode(&self) -> Vec<u8> {
+///         self.0.to_be_bytes().to_vec()
+///     }
+///     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+///         Ok(MyKey(u32::from_be_bytes(bytes.try_into().map_err(DecodeError::new)?)))
+///     }
+/// }
+/// ```
+pub trait KeyCodec: Sized + sealed::Sealed {
     /// The wire encoding produced by this codec.
     const ENCODING: KeyEncodingId;
 
