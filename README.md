@@ -1,7 +1,8 @@
 # bplus_store
 
-> Status: **pre-1.0**. The public API and on-disk format may still change; the 1.0
-> checklist is in [ROADMAP.md](ROADMAP.md).
+> Status: **1.0**. The public API and the on-disk format follow semver: 1.x releases
+> will not break them. Databases written before 1.0 (0.7.x and earlier) cannot be opened.
+> Crash recovery is not yet exercised by a crash harness; see [ROADMAP.md](ROADMAP.md).
 > License: **MIT OR Apache-2.0**
 
 An embedded, copy-on-write **B+-tree** key-value store in Rust: synchronous, in-process,
@@ -48,7 +49,7 @@ crash-safe COW B+-trees with snapshot isolation. Differences:
 
 ```toml
 [dependencies]
-bplus_store = "0.7"
+bplus_store = "1"
 ```
 
 ```bash
@@ -131,8 +132,8 @@ value can, serialize it before the write and store a `Vec<u8>`.
 
 **`ApiError`** is `#[non_exhaustive]`: later releases may add variants, so a `match` on it
 needs a wildcard arm. Errors a caller can act on have their own variants: `TreeNotFound`,
-`TreeExists`, `IncompatibleKeyType`, `Locked`, `IncompatibleFormat` (another format version
-or page size), `Corruption`, `KeyTooLarge`, `EntryTooLarge`, `InvalidOrder`, `TxnAborted`,
+`TreeExists`, `IncompatibleKeyType`, `Locked`, `IncompatibleFormat` (another format version,
+page size, or a format feature this build does not support), `Corruption`, `KeyTooLarge`, `EntryTooLarge`, `InvalidOrder`, `TxnAborted`,
 `TreeDropped`, `InUse`, `Poisoned`, `Decode`, and `Io` (keeping the `io::Error` and its
 kind). `Internal` means a bug.
 
@@ -210,7 +211,7 @@ Allocator state is not written on commit; it is restored on open (below).
 `Db::open`:
 
 1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C,
-   page size 4096).
+   page size 4096, no unknown incompatible feature flags).
 2. Replays the manifest into the catalog.
 3. Reads each tree's root and height from its newer A/B metadata slot.
 4. Restores the page allocator:
@@ -312,7 +313,7 @@ storage, LMDB or redb.
 
 ## Roadmap
 
-Known limitations, the 1.0 checklist, and later phases are in [ROADMAP.md](ROADMAP.md). Feature
+Known limitations and later phases are in [ROADMAP.md](ROADMAP.md). Feature
 ideas not yet scheduled:
 
 - Prefix-compressed keys with restart points.

@@ -5,10 +5,14 @@ All notable changes to this project will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Pre-1.0: minor versions may include breaking changes. See `ROADMAP.md` for the
-path to a stable 1.0.0.
+From 1.0.0, the public API (`bplus_store::api`) and the on-disk format follow
+semver: 1.x releases do not break them.
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-10
+First stable release: the public API and the on-disk format are frozen.
+
 ### Added
 - **Fail-stop.** A commit whose `fdatasync` or metadata write fails poisons the
   database: every operation on every handle returns `ApiError::Poisoned` until it

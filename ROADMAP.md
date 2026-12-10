@@ -1,10 +1,11 @@
 # Roadmap
 
-Current release: **0.7.2** (pre-1.0). Fixed items are recorded in
+Current release: **1.0.0**. Fixed items are recorded in
 [CHANGELOG.md](CHANGELOG.md); this file lists open work only.
 
-1.0 is a semver commitment: a frozen public API and an on-disk format that 1.x
-releases will not break.
+The public API and the on-disk format follow semver: 1.x releases will not
+break them. A format feature added in 1.x sets a superblock `incompat_flags`
+bit only in databases that use it.
 
 ## Known limitations
 
@@ -43,24 +44,12 @@ releases will not break.
   (`NodeId`/`NodeView` live in `bplustree`, `Metadata` in `database`). Move them to
   lower modules, as was done for `tree_spec`.
 
-## Path to 1.0
-
-In order; the format freeze comes last.
-
-- [ ] **API freeze** of `Db`, `Tree`, `WriteTxn`, `RangeIter`, `ApiError`,
-  `KeyCodec`, `ValueCodec`. Their `Send`/`Sync` bounds are part of the API and
-  already pinned by `handles_are_send_and_sync`. Open: `cargo-semver-checks`
-  in CI from 1.0.
-- [x] **Format freeze**: superblock feature flags (`compat_flags`,
-  `incompat_flags`), so 1.x can add format features without a version bump,
-  and golden-bytes tests (`tests/format_golden.rs`) for the superblock,
-  metadata slot, manifest records, freelist snapshot, leaf and internal pages,
-  and the built-in key and value encodings.
-
 ## After 1.0
 
 ### Any 1.x release (no format change)
 
+- [ ] **`cargo-semver-checks` in CI**, against the published 1.0.0, so an
+  accidental breaking change to the public API fails the build.
 - [ ] **Backward-compatibility test against real 1.0 databases.** The golden
   tests check what the current code writes; nothing yet checks that the
   current code still reads what 1.0 wrote: pages with stale bytes left by
