@@ -229,7 +229,9 @@ checksum u32`.
 
 `checksum` sits at byte 8 in both node kinds (`PAGE_CHECKSUM_OFFSET`, pinned by
 compile-time assertions), so a verifier can find it without knowing the kind. It is
-reserved for per-page checksums: written as 0 and not verified yet (ROADMAP).
+reserved: written as 0 and not read. Node pages carry no checksum, as in LMDB and bbolt:
+COW never makes a torn page reachable, so checksums would only detect media or
+filesystem damage.
 
 ### Why slotted pages
 
@@ -374,10 +376,6 @@ behind the root, and racing commits on one tree would lose each other's updates.
 instead pins an epoch, reads the root, and walks the tree, summing each leaf's `key_count`
 header: one page read per node, no entry decoded, exact for that one version. `is_empty()`
 stops at the first non-empty leaf.
-
-An O(1) count is possible without changing the format: each commit records
-`new word → (base word, delta)` before its CAS, and the metadata write sums deltas back to
-the last written version. It is not implemented (ROADMAP).
 
 ### Durability
 

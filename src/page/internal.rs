@@ -46,7 +46,7 @@ pub struct Header {
     key_block_len: u16,
     /// Keeps `checksum` at the same offset as in the leaf header.
     reserved: u16,
-    /// Reserved for a page checksum; written as 0, not verified yet.
+    /// Reserved: written as 0 and not read.
     checksum: u32,
 }
 
