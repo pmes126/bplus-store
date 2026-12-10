@@ -57,7 +57,7 @@ pub struct Header {
     key_count: u16,
     key_block_len: u16,
     values_hi: u16,
-    /// Reserved for a page checksum; written as 0, not verified yet.
+    /// Reserved: written as 0 and not read.
     checksum: u32,
 }
 

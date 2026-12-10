@@ -21,13 +21,8 @@ bit only in databases that use it.
   write, but node pages carry no tree id or `txn_id`, so open cannot tell a
   torn write from a slot that went bad after its record was durable, whose
   other slot may point at pages since reused, by this or another tree.
-- **`len()` is O(n).** It walks the tree, since a stored count cannot be
-  published atomically with the root. An exact O(1) count needs no format
-  change: before its CAS, each commit records `new word → (base word, delta)`
-  in a per-tree map (withdrawn if the CAS fails), and the metadata write sums
-  the deltas back to the last written version and stores the count in the
-  reserved `size` field. Two empty transactions on one base build the same
-  word, so entries must count their registrations.
+- **`len()` is O(n), by design.** It walks the tree, since a stored count
+  cannot be published atomically with the root.
 - **At most 262,144 reader pins alive at once.** Each live guard (an open
   `RangeIter`, or an operation in progress) holds a reader slot; the slot array
   grows to 4,096 chunks of 64, and a pin beyond that panics. The array never
@@ -69,13 +64,6 @@ bit only in databases that use it.
   slots, but not the two orderings the proof rests on (the fence after a pin;
   the global epoch read before the reclaimer's scan): their windows are too
   narrow to hit by chance. Independent of the items above.
-- [ ] **Per-page checksums**, written into the reserved header field and
-  verified by `PagedNodeStorage` on read. Pages written before then carry 0, so
-  verification needs a marker (an `incompat_flags` bit) saying from when pages
-  are checksummed.
-- [ ] **Fail-stop on corruption found at runtime**: once pages are checksummed,
-  a checksum mismatch poisons the database (without checksums it cannot be told
-  apart from a bug).
 - [ ] **Commit-level batching** (follow-up to the group flush, see ARCHITECTURE
   *Group flush*). `flush` already shares one `fdatasync` among concurrent callers.
   Batching whole commits would go further: write the newest metadata record per

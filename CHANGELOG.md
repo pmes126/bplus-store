@@ -83,8 +83,8 @@ First stable release: the public API and the on-disk format are frozen.
     (previously `RPUS` and `FSL1`).
   - Freelist snapshot format v2 adds a CRC-32C; a v1 snapshot is ignored.
   - Node page headers are 12 bytes, with a `checksum u32` at byte 8 in both
-    leaf and internal pages, reserved for per-page checksums (written as 0, not
-    verified yet). Leaf pages hold 4 bytes less, internal pages 6.
+    leaf and internal pages, reserved (written as 0 and not read). Leaf pages
+    hold 4 bytes less, internal pages 6.
   - The manifest's `CreateTree` record no longer carries key limits.
   - Open checks the superblock's recorded page size (written before, never
     read) and refuses a database whose size differs from this build's 4096.
