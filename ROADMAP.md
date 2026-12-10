@@ -43,8 +43,6 @@ bit only in databases that use it.
 
 ### Any 1.x release (no format change)
 
-- [ ] **`cargo-semver-checks` in CI**, against the published 1.0.0, so an
-  accidental breaking change to the public API fails the build.
 - [ ] **Backward-compatibility test against real 1.0 databases.** The golden
   tests check what the current code writes; nothing yet checks that the
   current code still reads what 1.0 wrote: pages with stale bytes left by
