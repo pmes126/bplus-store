@@ -78,7 +78,7 @@ compile-time assertions.
 ```
  0      4      8          16         24         32         40     44    48
  ┌──────┬──────┬──────────┬──────────┬──────────┬──────────┬──────┬─────┐
- │magic │vers  │ gen_id   │page_size │next_pid  │fl_head   │crc32c│ pad │
+ │magic │vers  │ gen_id   │page_size │compat    │incompat  │crc32c│ pad │
  │"SUPR"│  2   │  u64     │  u64     │  u64     │  u64     │ u32  │ u32 │
  └──────┴──────┴──────────┴──────────┴──────────┴──────────┴──────┴─────┘
 ```
@@ -86,8 +86,12 @@ compile-time assertions.
 The CRC covers bytes 0..40. Magic, version, CRC, and page size are checked on every open;
 any mismatch fails the open. The page size is checked after the CRC, so a damaged field
 reports as corruption; a valid superblock with a size other than this build's 4096 is
-refused, since its pages would be misread. `next_pid` and `fl_head` are written as 0 and unused (allocator
-state is rebuilt on open, see *Recovery*).
+refused, since its pages would be misread. `gen_id` is reserved (written as 1, not read).
+
+`compat` and `incompat` are feature-flag words, one bit per optional format feature. A bit
+is set only once the database uses its feature, and a bit's meaning is never reused. An
+unknown `incompat` bit fails the open with `IncompatibleFormat`, naming the bits; unknown
+`compat` bits are ignored. This build defines no bits in either word and writes both as 0.
 
 ### Manifest log
 

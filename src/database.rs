@@ -656,8 +656,8 @@ fn write_superblock<S: PageStorage>(storage: &S) -> Result<(), DatabaseError> {
         version: SUPERBLOCK_VERSION,
         gen_id: 1,
         page_size: PAGE_SIZE as u64,
-        next_page_id: 0,
-        freelist_head: 0,
+        compat_flags: 0,
+        incompat_flags: 0,
         crc32c: 0,
         _pad: 0,
     }
