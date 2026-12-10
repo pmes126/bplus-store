@@ -8,6 +8,8 @@ pub mod concurrent_stress;
 #[cfg(test)]
 pub mod epoch_tests;
 #[cfg(test)]
+pub mod format_golden;
+#[cfg(test)]
 pub mod range_iter;
 #[cfg(test)]
 pub mod tree_edge_cases;
