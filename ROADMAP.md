@@ -54,9 +54,11 @@ In order; the format freeze comes last.
 - [ ] **Format freeze with compatibility tests**: golden-bytes tests per on-disk
   structure (pinning field order, sizes, byte order, checksum algorithm and
   coverage), and a committed 1.0 database that every later release must open.
-  Until then the format is guarded by `offset_of!` assertions in
-  `database/superblock.rs`. Done: superblock feature flags (`compat_flags`,
-  `incompat_flags`), so 1.x can add format features without a version bump.
+  Done: superblock feature flags (`compat_flags`, `incompat_flags`), so 1.x
+  can add format features without a version bump; golden-bytes tests
+  (`tests/format_golden.rs`) for the superblock, metadata slot, manifest
+  records, freelist snapshot, leaf and internal pages, and the built-in key and
+  value encodings. Open: the committed 1.0 database.
 
 ## After 1.0
 

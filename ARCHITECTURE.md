@@ -71,7 +71,8 @@ used by `storage` and `bplustree`). `tree_spec` and the lower layers do not impo
 ```
 
 All checksums are CRC-32C. Checksum offsets are derived with `offset_of!` and pinned by
-compile-time assertions.
+compile-time assertions. `tests/format_golden.rs` writes each structure below with the
+production code and compares it byte for byte with the layout described here.
 
 ### Superblock (page 0)
 
