@@ -32,7 +32,8 @@ releases will not break.
   grows to 4,096 chunks of 64, and a pin beyond that panics. The array never
   shrinks while the database is open (8 KB per 64 slots).
 - **No compaction.** Freed pages are reused, but `data.db` never shrinks.
-- **No format migration.** A different `SUPERBLOCK_VERSION` is rejected on open.
+- **No format migration.** A different `SUPERBLOCK_VERSION`, or an unknown
+  `incompat_flags` bit, is rejected on open.
 - **Commits on one hot tree can exhaust their retries.** Writers to the same
   tree that collide retry up to 10 times, then return `ApiError::TxnAborted`.
   With four writers on one tree: about 4 in 800 puts when `fdatasync` is cheap
@@ -54,7 +55,8 @@ In order; the format freeze comes last.
   structure (pinning field order, sizes, byte order, checksum algorithm and
   coverage), and a committed 1.0 database that every later release must open.
   Until then the format is guarded by `offset_of!` assertions in
-  `database/superblock.rs`.
+  `database/superblock.rs`. Done: superblock feature flags (`compat_flags`,
+  `incompat_flags`), so 1.x can add format features without a version bump.
 
 ## After 1.0
 
@@ -72,7 +74,7 @@ In order; the format freeze comes last.
   narrow to hit by chance. Independent of the items above.
 - [ ] **Per-page checksums**, written into the reserved header field and
   verified by `PagedNodeStorage` on read. Pages written before then carry 0, so
-  verification needs a marker (e.g. a superblock flag) saying from when pages
+  verification needs a marker (an `incompat_flags` bit) saying from when pages
   are checksummed.
 - [ ] **Fail-stop on corruption found at runtime**: once pages are checksummed,
   a checksum mismatch poisons the database (without checksums it cannot be told

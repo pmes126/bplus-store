@@ -15,6 +15,11 @@ path to a stable 1.0.0.
   is reopened, and no freelist snapshot is written. So does a failed manifest
   write or fsync in `create_tree`, `rename_tree` or `drop_tree`. `Db::poison(reason)` does the
   same for the client and waits for in-flight writes.
+- **Format feature flags.** The superblock's two unused words (`next_page_id`,
+  `freelist_head`, always 0) are now `compat_flags` and `incompat_flags`. Open
+  refuses a database with an unknown `incompat_flags` bit
+  (`ApiError::IncompatibleFormat`) and ignores unknown `compat_flags` bits. No
+  bits are defined yet; the layout and format version are unchanged.
 - `ApiError::TreeDropped`, `ApiError::InUse`.
 - `ROADMAP.md`: limitations and the path to 1.0.
 - **`Send`/`Sync` guarantee.** `Db`, `Tree`, `RangeIter`, and `WriteTxn` are

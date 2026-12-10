@@ -1312,6 +1312,52 @@ fn open_rejects_a_different_page_size() {
     );
 }
 
+/// An unknown incompatible-feature bit refuses the open and names the bit;
+/// an unknown compatible-feature bit is ignored. Both superblocks carry a
+/// valid CRC, so the flag check itself decides.
+#[test]
+fn open_checks_format_feature_flags() {
+    use crate::database::superblock::Superblock;
+    use std::os::unix::fs::FileExt;
+    use zerocopy::AsBytes;
+
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        db.create_tree::<u64, u64>("t", 64)
+            .unwrap()
+            .put(&1, &1)
+            .unwrap();
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    let mut buf = [0u8; std::mem::size_of::<Superblock>()];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    let good = *Superblock::from_bytes(&buf).unwrap();
+    assert_eq!((good.compat_flags, good.incompat_flags), (0, 0));
+
+    let mut sb = good;
+    sb.incompat_flags = 1 << 63;
+    file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    let err = Db::open(dir.path()).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, ApiError::IncompatibleFormat(m) if m.contains("0x8000000000000000")),
+        "{err:?}"
+    );
+
+    let mut sb = good;
+    sb.compat_flags = 1 << 63;
+    file.write_all_at(sb.with_crc().as_bytes(), 0).unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(
+        db.tree::<u64, u64>("t", 64).unwrap().get(&1).unwrap(),
+        Some(1)
+    );
+}
+
 #[test]
 fn format_version_returns_superblock_version() {
     use crate::database::superblock::SUPERBLOCK_VERSION;

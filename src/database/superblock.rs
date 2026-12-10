@@ -13,6 +13,11 @@ pub const SUPERBLOCK_MAGIC: u32 = u32::from_le_bytes(*b"SUPR");
 pub const SUPERBLOCK_VERSION: u32 = 2;
 const SUPERBLOCK_SIZE: usize = std::mem::size_of::<Superblock>();
 
+/// `compat_flags` bits this build understands. None are defined yet.
+pub const KNOWN_COMPAT_FLAGS: u64 = 0;
+/// `incompat_flags` bits this build understands. None are defined yet.
+pub const KNOWN_INCOMPAT_FLAGS: u64 = 0;
+
 /// Magic number for a freelist snapshot file. Stored little-endian, so the
 /// first four bytes of `freelist.snapshot` read "FLS1".
 pub const FREELIST_SNAPSHOT_MAGIC: u32 = u32::from_le_bytes(*b"FLS1");
@@ -107,14 +112,18 @@ pub struct Superblock {
     pub magic: u32,
     /// Format version number.
     pub version: u32,
-    /// Monotonically increasing generation counter.
+    /// Reserved: written as 1, not read.
     pub gen_id: u64,
     /// Page size used by this store.
     pub page_size: u64,
-    /// Next page ID to allocate.
-    pub next_page_id: u64,
-    /// Head page of the freelist chain (0 = none).
-    pub freelist_head: u64,
+    /// Format features an older build may ignore: an unknown bit does not
+    /// stop the open.
+    pub compat_flags: u64,
+    /// Format features a build must understand to open the database: an
+    /// unknown bit fails the open with `IncompatibleFormat`. A bit is set only
+    /// once the database uses its feature, and a bit's meaning is never
+    /// reused.
+    pub incompat_flags: u64,
     /// CRC-32C over the superblock fields.
     pub crc32c: u32,
     pub _pad: u32,
@@ -165,8 +174,8 @@ impl Superblock {
         self
     }
 
-    /// Validates the magic number, version, CRC-32C, and page size of this
-    /// superblock.
+    /// Validates the magic number, version, CRC-32C, page size, and
+    /// incompatible feature flags of this superblock.
     pub fn validate(&self) -> Result<(), DatabaseError> {
         if self.magic != SUPERBLOCK_MAGIC {
             return Err(DatabaseError::Corruption(
@@ -193,6 +202,12 @@ impl Superblock {
             return Err(DatabaseError::IncompatibleFormat(format!(
                 "database page size is {} bytes; this build supports {PAGE_SIZE}",
                 self.page_size
+            )));
+        }
+        let unknown = self.incompat_flags & !KNOWN_INCOMPAT_FLAGS;
+        if unknown != 0 {
+            return Err(DatabaseError::IncompatibleFormat(format!(
+                "database uses format features this build does not support: {unknown:#x}"
             )));
         }
         Ok(())
