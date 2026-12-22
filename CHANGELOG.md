@@ -10,6 +10,32 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-22
+Bug fixes from an external review of 1.0.0. The API and the on-disk format are
+unchanged.
+
+### Fixed
+- **Repeated overwrites of a key panicked.** A leaf never reclaimed the bytes of
+  replaced values, so it filled with dead bytes and split, even when it held a
+  single key; that left an empty leaf with a duplicate separator. The 5th put of
+  a 1,500-byte value to one key panicked; with 8-byte values, put 1,523. A leaf
+  now compacts before reporting `PageFull`, writes a value no larger than the
+  old one in place, and compacts after a split; splitting a leaf with fewer than
+  two keys is an error.
+- **Deletes with long keys failed or panicked.** Merging an internal node into
+  its left sibling put the parent's separator at the wrong index (`Index out of
+  bounds`, or keys out of order). The merge checks left out that separator's
+  bytes and key (`PageFull` with keys of 200 bytes or more). Removing a child
+  pointer read one past the last, which panicked on an exactly full page.
+  Internal merges are now built on a copy and change the parent only if they
+  fit.
+- **Puts with keys of mixed lengths could fail with `PageFull`.** A full
+  internal node was split by key count, which can leave one half too full for
+  the new separator. It is now split by bytes, so both halves always fit.
+
+### Changed
+- The crate description on crates.io.
+
 ## [1.0.0] - 2026-12-10
 First stable release: the public API and the on-disk format are frozen.
 
