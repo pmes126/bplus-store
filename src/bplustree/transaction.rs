@@ -161,15 +161,18 @@ impl WriteTransaction {
                 Err(e) => return Err(TreeError::Commit(e)),
             }
             if res.is_ok() {
-                // Retire the replaced pages at the current epoch (try_commit advanced
-                // it after publishing), then run the commit's one reclaim pass. It
-                // comes after the retire, so these pages are freed now, not at the
-                // next commit, if no reader is pinned.
+                // The tree holds the replaced pages until neither metadata slot
+                // can point at them, and hands back those (of this commit or
+                // earlier ones) that no slot needs any more. Retire those at the
+                // current epoch (try_commit advanced it after publishing), then
+                // run the commit's one reclaim pass. It comes after the retire,
+                // so they are freed now, not at the next commit, if no reader is
+                // pinned.
+                let txn_id = PackedMeta::from_raw(base_version.base_word).txn_id() + 1;
+                let ready =
+                    tree.hold_replaced_pages(txn_id, std::mem::take(&mut reclaimed_nodes_local));
                 let epoch_mgr = tree.epoch_mgr();
-                epoch_mgr.add_reclaim_candidates(
-                    epoch_mgr.current(),
-                    std::mem::take(&mut reclaimed_nodes_local),
-                );
+                epoch_mgr.add_reclaim_candidates(epoch_mgr.current(), ready);
                 tree.reclaim_deferred()?;
                 self.changes.clear();
                 return Ok(TxnStatus::Committed { deleted });

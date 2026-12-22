@@ -187,8 +187,10 @@ commits that arrive while it runs share the next one, so syncs per second are bo
 the disk rather than by the number of writers. Each commit still returns only after a sync
 that started after its own writes. A failed sync fails every commit it covered.
 
-If the metadata write is torn, that slot fails its CRC and the tree cannot be opened (by
-design, see [ROADMAP.md](ROADMAP.md#known-limitations)); other trees are unaffected.
+If a metadata slot is torn or damaged, it fails its CRC and the tree opens from the other
+slot: a tree keeps the pages its last commits replaced until neither slot can point at
+them, so both slots always name intact trees. Only if both slots fail is the tree lost;
+other trees are unaffected.
 
 Allocator state is not written on commit; it is restored on open (below).
 
@@ -209,7 +211,8 @@ Allocator state is not written on commit; it is restored on open (below).
 1. Takes the `db.lock` flock and validates the superblock (magic `SUPR`, version, CRC-32C,
    page size 4096, no unknown incompatible feature flags).
 2. Replays the manifest into the catalog.
-3. Reads each tree's root and height from its newer A/B metadata slot.
+3. Reads each tree's root and height from its newest valid A/B metadata slot, and writes
+   that record into the other slot if it differs or is damaged.
 4. Restores the page allocator:
    - High-water mark ≥ the data file length in pages. Node pages are flushed before
      metadata, so every committed page lies inside the file.
@@ -218,7 +221,8 @@ Allocator state is not written on commit; it is restored on open (below).
      not metadata pages).
    - Otherwise rebuilt: every page not reachable from a committed root and not a metadata
      page is free. A tree that cannot be walked fails the open with a corruption error. A
-     tree with unreadable metadata is skipped: its pages become free and the tree is lost.
+     tree with both metadata slots unreadable is skipped: its pages become free and the
+     tree is lost.
    - The snapshot is deleted (and the directory fsynced) before any allocation, so a stale
      snapshot cannot survive a later crash.
 

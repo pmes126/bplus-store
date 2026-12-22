@@ -26,9 +26,19 @@ pub enum MetadataError {
 /// Reads, writes, and commits double-buffered tree metadata pages.
 pub struct MetadataManager;
 
+/// Result of [`MetadataManager::equalize_slots`].
+pub struct Equalized {
+    /// The newest valid record, now in both slots.
+    pub meta: Metadata,
+    /// A slot was written (the caller must flush).
+    pub written: bool,
+    /// The other slot failed its checks (the error), and was rewritten.
+    pub repaired: Option<String>,
+}
+
 impl MetadataManager {
     /// Reads the metadata page at `slot`, validates its checksum, and returns it.
-    fn read_metadata<S: PageStorage>(
+    pub(crate) fn read_metadata<S: PageStorage>(
         storage: &S,
         slot: u64,
     ) -> Result<MetadataPage, MetadataError> {
@@ -69,18 +79,60 @@ impl MetadataManager {
     }
 
     /// Like [`read_active_meta`](Self::read_active_meta), also returning the
-    /// slot the record was read from. On a tie (a new tree) slot A is active.
+    /// slot the record was read from. On a tie slot A is active.
+    ///
+    /// If one slot fails its checks, the other is used: a tree holds the pages
+    /// its last commits replaced until neither slot can point at them, so
+    /// either valid record names an intact tree. Fails only if both fail.
     pub fn read_active_meta_and_slot<S: PageStorage>(
         storage: &S,
         meta_a: u64,
         meta_b: u64,
     ) -> Result<(Metadata, u64), MetadataError> {
-        let meta0 = Self::read_metadata(storage, meta_a)?;
-        let meta1 = Self::read_metadata(storage, meta_b)?;
-        Ok(if meta0.data.txn_id >= meta1.data.txn_id {
-            (meta0.data, meta_a)
-        } else {
-            (meta1.data, meta_b)
+        match (
+            Self::read_metadata(storage, meta_a),
+            Self::read_metadata(storage, meta_b),
+        ) {
+            (Ok(a), Ok(b)) if a.data.txn_id >= b.data.txn_id => Ok((a.data, meta_a)),
+            (_, Ok(b)) => Ok((b.data, meta_b)),
+            (Ok(a), Err(_)) => Ok((a.data, meta_a)),
+            (Err(e), Err(_)) => Err(e),
+        }
+    }
+
+    /// Makes both slots hold the newest valid record, rewriting the other slot
+    /// if it differs or fails its checks; the caller must flush. Fails if both
+    /// slots fail.
+    pub fn equalize_slots<S: PageStorage>(
+        storage: &S,
+        meta_a: u64,
+        meta_b: u64,
+    ) -> Result<Equalized, MetadataError> {
+        let a = Self::read_metadata(storage, meta_a);
+        let b = Self::read_metadata(storage, meta_b);
+        let (newest, other_slot) = match (&a, &b) {
+            (Ok(a), Ok(b)) if a.data.txn_id >= b.data.txn_id => (a.data, meta_b),
+            (_, Ok(b)) => (b.data, meta_a),
+            (Ok(a), Err(_)) => (a.data, meta_b),
+            (Err(_), Err(_)) => return Err(a.err().unwrap()),
+        };
+        let other = if other_slot == meta_a { &a } else { &b };
+        let repaired = other.as_ref().err().map(ToString::to_string);
+        if other
+            .as_ref()
+            .is_ok_and(|o| o.data.as_bytes() == newest.as_bytes())
+        {
+            return Ok(Equalized {
+                meta: newest,
+                written: false,
+                repaired,
+            });
+        }
+        Self::commit_metadata_with_object(storage, other_slot, &newest)?;
+        Ok(Equalized {
+            meta: newest,
+            written: true,
+            repaired,
         })
     }
 
