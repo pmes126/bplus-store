@@ -1,7 +1,7 @@
 # Roadmap
 
-Current release: **1.0.0**. Fixed items are recorded in
-[CHANGELOG.md](CHANGELOG.md); this file lists open work only.
+Fixed items are recorded in [CHANGELOG.md](CHANGELOG.md); this file lists open
+work only.
 
 The public API and the on-disk format follow semver: 1.x releases will not
 break them. A format feature added in 1.x sets a superblock `incompat_flags`
@@ -21,8 +21,6 @@ bit only in databases that use it.
   write, but node pages carry no tree id or `txn_id`, so open cannot tell a
   torn write from a slot that went bad after its record was durable, whose
   other slot may point at pages since reused, by this or another tree.
-- **`len()` is O(n), by design.** It walks the tree, since a stored count
-  cannot be published atomically with the root.
 - **At most 262,144 reader pins alive at once.** Each live guard (an open
   `RangeIter`, or an operation in progress) holds a reader slot; the slot array
   grows to 4,096 chunks of 64, and a pin beyond that panics. The array never
@@ -52,9 +50,16 @@ bit only in databases that use it.
   dir before opening, excluded from the package, never regenerated), or a CI
   job that builds a generator at the `v1.0.0` tag and opens its output with
   the current code. Needed before the first 1.x change to the read path.
-- [ ] **Failpoints inside the commit path**, between the node-page flush, the
-  metadata write, and the final flush. The only existing failpoint
-  (`tree::commit::try_commit_failure`) fires before anything is written.
+- [ ] **Working failpoints, then failpoints inside the commit path**, between
+  the node-page flush, the metadata write, and the final flush. Today none take
+  effect: the `failpoints` feature enables `dep:fail` but not `fail/failpoints`,
+  so `fail_point!` compiles to nothing, and no test configures the one failpoint
+  (`tree::commit::try_commit_failure`, before anything is written). Enabling
+  `fail/failpoints` then fails to compile: `fail_point!` returns its closure's
+  value from `try_commit`, and the closure yields `()`, not a `Result`.
+- [ ] **Stricter Clippy lints.** `[workspace.lints.clippy]` (pedantic, nursery)
+  has no effect: the crate is not a workspace member, and there is no `[lints]`
+  table. Either move it to `[lints.clippy]` and fix the warnings, or remove it.
 - [ ] **Crash harness**: crash at every failpoint, reopen, and verify the last
   committed state with no partial commits.
 - [ ] **Loom model of pin versus reclaim** (`storage/epoch.rs`). The stress test
@@ -109,6 +114,16 @@ Each request costs an IPC round trip (tens of µs) instead of an in-process call
 
 - [ ] A seeded harness (e.g. `turmoil` or `madsim`) injecting partitions,
   reordering, and crashes into the replicated system.
+
+### Not scheduled
+
+- Prefix-compressed keys with restart points (`KeyFormat` id 1 is reserved).
+- Bulk-load path: sorted input, leaves filled left to right, internal nodes
+  built bottom-up (estimate in ARCHITECTURE *Space amplification*).
+- Overflow pages for values over ~2 KB.
+- Fuzz testing of operation sequences against tree invariants.
+- Page size chosen when a database is created (the superblock records it; open
+  refuses a size other than 4096).
 
 ### If there is demand
 

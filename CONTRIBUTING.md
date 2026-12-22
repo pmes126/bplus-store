@@ -18,12 +18,6 @@ cargo test --tests
 cargo bench --no-run
 ```
 
-Also run the failpoint-driven tests, which CI does not:
-
-```bash
-cargo test --tests --features failpoints
-```
-
 ## Tests
 
 Tests live in `src/tests/`, one module per area (`api_db`, `concurrent_stress`,
