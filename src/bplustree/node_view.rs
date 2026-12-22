@@ -401,7 +401,7 @@ impl NodeView {
     }
 
     /// Merges `other` into `self`. Both nodes must be the same kind.
-    pub fn merge_into(&mut self, other: &mut NodeView) -> Result<(), NodeViewError> {
+    pub fn merge_into(&mut self, other: &NodeView) -> Result<(), NodeViewError> {
         match (self, other) {
             (
                 NodeView::Internal {
@@ -498,7 +498,7 @@ mod tests {
         leaf2.insert(b"key4", Some(b"value4"), None)?;
 
         // Merge leaf2 into leaf1
-        leaf1.merge_into(&mut leaf2)?;
+        leaf1.merge_into(&leaf2)?;
 
         // Verify that leaf1 now contains all key-value pairs
         assert_eq!(leaf1.entry_count(), 4);
@@ -519,7 +519,7 @@ mod tests {
         internal2.write_leftmost_child(3)?; // Leftmost child
         internal2.insert(b"key6", None, Some(3))?;
         internal2.insert(b"key8", None, Some(4))?;
-        internal1.merge_into(&mut internal2)?;
+        internal1.merge_into(&internal2)?;
         assert_eq!(internal1.entry_count(), 4);
         assert_eq!(internal1.key_at(0)?, b"key2");
         assert_eq!(internal1.child_ptr_at(0)?, 0); // Leftmost child

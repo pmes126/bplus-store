@@ -641,6 +641,112 @@ fn overwrite_many_keys_with_growing_and_shrinking_values() {
 }
 
 // ---------------------------------------------------------------------------
+// Deletes with long keys (pages fill by bytes before reaching the order)
+// ---------------------------------------------------------------------------
+
+/// Inserts `n` keys of `key_len` bytes, deletes them in `order`, and every
+/// `check_every` deletes compares a full scan with a reference set, which
+/// catches lost and misordered keys alike.
+fn delete_all_and_check(key_len: usize, n: u32, order: &[u32], check_every: usize) {
+    use std::collections::BTreeSet;
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+    let key = |i: u32| {
+        let mut k = format!("{i:08}").into_bytes();
+        k.resize(key_len, b'x');
+        k
+    };
+    let mut model = BTreeSet::new();
+    for i in 0..n {
+        t.put(&key(i), &vec![1u8; 8]).unwrap();
+        model.insert(key(i));
+    }
+    for (step, &i) in order.iter().enumerate() {
+        assert!(
+            t.delete(&key(i)).unwrap(),
+            "key_len {key_len}: delete #{step} of key {i}"
+        );
+        model.remove(&key(i));
+        if step % check_every == 0 || step + 1 == order.len() {
+            let scan: Vec<Vec<u8>> = t
+                .range_from(&Vec::new())
+                .unwrap()
+                .map(|e| e.unwrap().0)
+                .collect();
+            assert!(
+                scan.iter().eq(model.iter()),
+                "key_len {key_len}: tree differs from model after {} deletes",
+                step + 1
+            );
+        }
+    }
+    assert_eq!(t.len().unwrap(), 0);
+}
+
+#[test]
+fn delete_long_keys_scattered() {
+    // Used to fail with "Index out of bounds" (64- and 100-byte keys: the
+    // internal merge put the separator at the wrong index) or PageFull
+    // (200- and 400-byte keys: the merge size check left out the separator).
+    let n = 4000u32;
+    let order: Vec<u32> = (0..n)
+        .map(|s| (s as u64 * 7919 % n as u64) as u32)
+        .collect();
+    for key_len in [16, 64, 100, 200, 400, 1000] {
+        delete_all_and_check(key_len, n, &order, 100);
+    }
+}
+
+#[test]
+fn delete_long_keys_ascending_and_descending() {
+    let n = 3000u32;
+    let asc: Vec<u32> = (0..n).collect();
+    let desc: Vec<u32> = (0..n).rev().collect();
+    for key_len in [64, 200, 1000] {
+        delete_all_and_check(key_len, n, &asc, 150);
+        delete_all_and_check(key_len, n, &desc, 150);
+    }
+}
+
+#[test]
+fn interleaved_puts_and_deletes_with_long_keys_match_model() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use std::collections::BTreeMap;
+    for key_len in [8usize, 64, 300] {
+        let mut rng = StdRng::seed_from_u64(key_len as u64);
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let mut model = BTreeMap::new();
+        for step in 0..6000 {
+            let mut k = format!("{:06}", rng.gen_range(0..1500)).into_bytes();
+            k.resize(key_len, b'x');
+            if rng.gen_bool(0.55) {
+                let v = vec![step as u8; rng.gen_range(0..200)];
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            } else {
+                assert_eq!(t.delete(&k).unwrap(), model.remove(&k).is_some());
+            }
+        }
+        let scan: Vec<(Vec<u8>, Vec<u8>)> = t
+            .range_from(&Vec::new())
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert!(
+            scan.iter().eq(model
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+                .iter()),
+            "key_len {key_len}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
 

@@ -357,7 +357,7 @@ impl InternalPage {
         //self.buf[hole_start .. hole_start + repl.len()].copy_from_slice(&repl);
 
         // remove child at idx+1
-        self.children_shift_left_from(idx + 1);
+        self.children_shift_left_from(idx + 1, self.key_count() as usize + 1);
 
         let tail_src_start = ks + range.end;
         let tail_src_end = ks + old_len + self.children_len(); // include children to move them
@@ -519,10 +519,17 @@ impl InternalPage {
         self.write_child_at(idx, child)
     }
 
-    /// Delete the child pointer at idx
+    /// Deletes the child pointer at `idx`. Call it right after
+    /// [`Self::delete_key_at`], which removes a key but leaves its child, so
+    /// the page holds `key_count() + 2` children. To remove a key with its
+    /// right child in one step, use [`Self::delete_separator`].
     #[inline]
     pub fn delete_child_at(&mut self, idx: usize) -> Result<(), PageError> {
-        self.children_shift_left_from(idx);
+        let count = self.key_count() as usize + 2;
+        if idx >= count {
+            return Err(PageError::IndexOutOfBounds {});
+        }
+        self.children_shift_left_from(idx, count);
         Ok(())
     }
 
@@ -535,12 +542,13 @@ impl InternalPage {
         self.buf.copy_within(src..src + bytes, dst);
     }
 
-    fn children_shift_left_from(&mut self, from: usize) {
+    /// Removes child `from` of the `count` stored, shifting the later ones left.
+    fn children_shift_left_from(&mut self, from: usize, count: usize) {
+        debug_assert!(from < count);
         let base = self.children_base();
-        let len = self.key_count() as usize + 1;
         let src = base + (from + 1) * CHILD_ID_SIZE;
         let dst = base + from * CHILD_ID_SIZE;
-        let bytes = (len - from) * CHILD_ID_SIZE;
+        let bytes = (count - from - 1) * CHILD_ID_SIZE;
         self.buf.copy_within(src..src + bytes, dst);
     }
 
@@ -720,6 +728,42 @@ mod tests {
 
     /// Filling a page with long keys ends in `PageFull`, never a panic, and
     /// every key and child written before that stays readable.
+    /// Deleting a separator from a full page must not read past the last
+    /// child pointer. With 1,009-byte keys (1,001 + 8) four entries fill the
+    /// buffer exactly, so a one-pointer overread would panic.
+    #[test]
+    fn delete_separator_from_full_page_keeps_children() {
+        for len in [8usize, 100, 1001] {
+            let key = |i: u64| {
+                let mut k = vec![0xAB; len];
+                k.extend_from_slice(&i.to_be_bytes());
+                k
+            };
+            let mut full = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+            let mut n = 0u64;
+            while full.insert_encoded(&key(n), n + 1).is_ok() {
+                n += 1;
+            }
+            for del in [n - 1, 0, n / 2] {
+                let mut page = full;
+                page.delete_separator(del as usize).unwrap();
+                let scratch = &mut ScratchBuf::new();
+                let kept: Vec<u64> = (0..n).filter(|&i| i != del).collect();
+                assert_eq!(page.key_count() as usize, kept.len());
+                assert_eq!(page.read_child_at(0).unwrap(), 0, "len {len}, del {del}");
+                for (pos, &i) in kept.iter().enumerate() {
+                    assert_eq!(page.get_key_at(pos, scratch).unwrap(), key(i));
+                    // Separator i's right child is i + 1.
+                    assert_eq!(
+                        page.read_child_at(pos + 1).unwrap(),
+                        i + 1,
+                        "len {len}, del {del}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn filling_with_long_keys_returns_page_full() {
         for len in [8usize, 100, 200, 333, 600] {

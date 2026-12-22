@@ -1418,36 +1418,53 @@ where
                 let merged_node_id = self.write_node_view(merged_node, track)?;
 
                 track.reclaim(parent_node.child_ptr_at(idx)?);
-                parent_node.delete_child_at(idx)?;
                 track.reclaim(left_sibling_id);
+                // Drop the separator and `node`'s pointer (child `idx`); the
+                // left pointer then points to the merged node.
+                parent_node.delete_at(parent_key_idx)?;
                 parent_node.replace_child_at(left_child_idx, merged_node_id)?;
-                if parent_node.keys_len() > 0 {
-                    parent_node.delete_key_at(parent_key_idx)?;
-                }
                 Ok(Some(merged_node_id))
             }
             (NodeView::Internal { .. }, NodeView::Internal { .. }) => {
-                if left_sibling.keys_len() + node.keys_len() > self.max_keys
-                    || !left_sibling.can_merge_physically(node)
-                {
+                let separator_key = parent_node.key_bytes_at(parent_key_idx)?.to_vec();
+                let Some(merged_node) = self.merge_internal(&left_sibling, &separator_key, node)?
+                else {
                     return Ok(None);
-                }
-                // Pull the separator key from the parent down into the left sibling.
-                let separator_key = parent_node.delete_key_at(parent_key_idx)?;
-                left_sibling.insert_separator_at(
-                    node.keys_len() + 1,
-                    separator_key.as_bytes(),
-                    node.child_ptr_at(0)?,
-                )?;
-                let merged_node = self.merge_nodes_view(&mut left_sibling, node)?;
-                let merged_node_id = self.write_node_view(merged_node, track)?;
+                };
+                // The merge fits: only now change the parent.
+                let merged_node_id = self.write_node_view(&merged_node, track)?;
                 track.reclaim(parent_node.child_ptr_at(idx)?);
-                parent_node.delete_child_at(idx)?;
                 track.reclaim(left_sibling_id);
+                parent_node.delete_at(parent_key_idx)?;
                 parent_node.replace_child_at(left_child_idx, merged_node_id)?;
                 Ok(Some(merged_node_id))
             }
             _ => Err(TreeError::Invariant("mismatched node types for merge")),
+        }
+    }
+
+    /// Builds the merge of two adjacent internal nodes: `left`'s entries, the
+    /// parent's `separator` (pulled down, pointing to `right`'s first child),
+    /// then `right`'s entries. Returns `None`, changing nothing, if the result
+    /// would exceed `max_keys` or not fit in a page; the separator's bytes
+    /// count, so this is decided by trying the merge on a copy.
+    fn merge_internal(
+        &self,
+        left: &NodeView,
+        separator: &[u8],
+        right: &NodeView,
+    ) -> Result<Option<NodeView>, TreeError> {
+        if left.keys_len() + 1 + right.keys_len() > self.max_keys {
+            return Ok(None);
+        }
+        let mut merged = *left;
+        let attempt = merged
+            .insert_separator_at(merged.keys_len(), separator, right.child_ptr_at(0)?)
+            .and_then(|()| merged.merge_into(right));
+        match attempt {
+            Ok(()) => Ok(Some(merged)),
+            Err(NodeViewError::Page(PageError::PageFull {})) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1478,39 +1495,28 @@ where
                 {
                     return Ok(None);
                 }
-                let merged_node = self.merge_nodes_view(node, &mut right_sibling)?;
+                let merged_node = self.merge_nodes_view(node, &right_sibling)?;
                 let merged_node_id = self.write_node_view(merged_node, track)?;
                 track.reclaim(parent_node.child_ptr_at(right_idx)?);
-                parent_node.delete_child_at(right_idx)?;
                 track.reclaim(parent_node.child_ptr_at(idx)?);
+                // Drop the separator and the right sibling's pointer (child
+                // `idx + 1`); child `idx` then points to the merged node.
+                parent_node.delete_at(parent_key_idx)?;
                 parent_node.replace_child_at(idx, merged_node_id)?;
-                if parent_node.keys_len() > 0 {
-                    parent_node.delete_key_at(parent_key_idx)?;
-                }
                 Ok(Some(merged_node_id))
             }
             (NodeView::Internal { .. }, NodeView::Internal { .. }) => {
-                if node.keys_len() + right_sibling.keys_len() > self.max_keys
-                    || !node.can_merge_physically(&right_sibling)
-                {
+                let separator_key = parent_node.key_bytes_at(parent_key_idx)?.to_vec();
+                let Some(merged_node) =
+                    self.merge_internal(node, &separator_key, &right_sibling)?
+                else {
                     return Ok(None);
-                }
-
-                // Pull the separator key from the parent down into the left node,
-                // then absorb the right sibling's first child pointer.
-                let separator_key = parent_node.delete_key_at(parent_key_idx)?;
-                node.insert_separator_at(
-                    node.keys_len(),
-                    separator_key.as_bytes(),
-                    right_sibling.child_ptr_at(0)?,
-                )?;
-
-                let merged_node = self.merge_nodes_view(node, &mut right_sibling)?;
-                let merged_node_id = self.write_node_view(merged_node, track)?;
-
+                };
+                // The merge fits: only now change the parent.
+                let merged_node_id = self.write_node_view(&merged_node, track)?;
                 track.reclaim(parent_node.child_ptr_at(right_idx)?);
-                parent_node.delete_child_at(right_idx)?;
                 track.reclaim(parent_node.child_ptr_at(idx)?);
+                parent_node.delete_at(parent_key_idx)?;
                 parent_node.replace_child_at(idx, merged_node_id)?;
                 Ok(Some(merged_node_id))
             }
@@ -1522,9 +1528,9 @@ where
     pub fn merge_nodes_view<'a>(
         &'a self,
         left_node: &'a mut NodeView,
-        right_node: &'a mut NodeView,
+        right_node: &NodeView,
     ) -> Result<&'a NodeView, TreeError> {
-        match (&mut *left_node, &mut *right_node) {
+        match (&mut *left_node, right_node) {
             (NodeView::Leaf { .. }, NodeView::Leaf { .. }) => {
                 if left_node.keys_len() + right_node.keys_len() > self.max_keys {
                     return Err(TreeError::Invariant("merge would exceed max keys"));

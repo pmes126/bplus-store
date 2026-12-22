@@ -314,8 +314,12 @@ the order is reached.
 | `keys_len() > max_keys` | split leaf, propagate |
 | `insert_separator_at` → `PageFull` | split internal node |
 | borrow target full | skip borrow, try merge |
-| merge would not fit (`can_merge_physically`) | skip merge |
+| leaf merge would not fit (`can_merge_physically`) | skip merge |
+| internal merge (separator included) exceeds `max_keys` or a page | skip merge; built on a copy, so the parent is unchanged |
 | neither borrow nor merge possible | keep the node underfull |
+
+A merge removes the separator and the absorbed sibling's pointer from the parent in one
+step (`delete_separator`), then points the surviving child at the merged node.
 
 Two limits make every split possible, both derived from the page layout:
 
