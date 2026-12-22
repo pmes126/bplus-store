@@ -10,6 +10,10 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-22
+Bug fixes, several found by an external review. The API and the on-disk format
+are unchanged.
+
 ### Fixed
 - **Keys of mixed lengths could become unreachable.** Replacing a key with a
   shorter one in a page moved the child pointers (or the leaf's slot directory)
@@ -26,7 +30,9 @@ semver: 1.x releases do not break them.
 - **A range scan could hide a read error and look complete.** If reading the
   next leaf failed (I/O error, damaged page), the iterator dropped the error and
   ended, as if the range had no more entries. It now yields the error, once,
-  after the last entry it could read, then ends.
+  after the last entry it could read, then ends. An entry that could not be read
+  inside a leaf returned the same error on every later call; the scan now ends
+  after it too.
 - **Damaged pages were reported as `ApiError::Internal`.** A node page that does
   not decode, a page with an invalid layout or key format, or a metadata page
   that fails its checksum now returns `ApiError::Corruption`; `Internal` is

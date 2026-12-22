@@ -1018,16 +1018,14 @@ fn range_empty_result() {
     assert!(results.is_empty());
 }
 
-/// A scan that cannot read the next leaf must report it, not end as if the
-/// range were complete; it used to drop the error and stop. A page that does
-/// not decode is `Corruption`, not `Internal` (which means a bug).
-#[test]
-fn scan_over_a_damaged_leaf_reports_corruption() {
+/// Writes `n` keys `k -> "v{k}"` to tree `t` (order 32), closes the database,
+/// and returns the live leaf pages with their first key, read from the file.
+/// Live means reachable from the committed root: freed pages may still hold
+/// old copies of leaves.
+fn live_leaves(dir: &std::path::Path, n: u64) -> Vec<(u64, u64)> {
     use std::os::unix::fs::FileExt;
-    let dir = TempDir::new().unwrap();
-    let n = 3000u64;
     {
-        let db = Db::open(dir.path()).unwrap();
+        let db = Db::open(dir).unwrap();
         let t = db.create_tree::<u64, String>("t", 32).unwrap();
         for k in 0..n {
             t.put(&k, &format!("v{k}")).unwrap();
@@ -1035,29 +1033,47 @@ fn scan_over_a_damaged_leaf_reports_corruption() {
         drop(t);
         db.close().unwrap();
     }
-    // A leaf (kind byte 1) whose first key lies in the middle of the range:
-    // reached by the scan only after moving on from earlier leaves.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.path().join("data.db"))
-        .unwrap();
-    let pages = file.metadata().unwrap().len() / crate::layout::PAGE_SIZE as u64;
-    let (page, first_key) = (16..pages)
-        .find_map(|p| {
+    let live = database::open::<FilePageStorage, _>(dir)
+        .unwrap()
+        .live_pages();
+    let file = std::fs::File::open(dir.join("data.db")).unwrap();
+    let mut leaves: Vec<(u64, u64)> = live
+        .into_iter()
+        .filter_map(|p| {
+            // Leaf header: kind u8 (1 = leaf), keyfmt u8, key_count u16, ...
+            // (12 bytes); then [u16 len | key], u64 keys big-endian.
             let mut buf = [0u8; 22];
             file.read_exact_at(&mut buf, p * crate::layout::PAGE_SIZE as u64)
                 .unwrap();
-            // Header: kind u8, keyfmt u8, key_count u16, ... (12 bytes); then
-            // [u16 len | key], u64 keys big-endian.
-            let first = u64::from_be_bytes(buf[14..22].try_into().unwrap());
-            (buf[0] == 1 && buf[2..4] != [0, 0] && first > n / 3 && first < n / 2)
-                .then_some((p, first))
+            (buf[0] == 1 && buf[2..4] != [0, 0])
+                .then(|| (p, u64::from_be_bytes(buf[14..22].try_into().unwrap())))
         })
-        .expect("a leaf in the middle");
-    file.write_all_at(&[0xFF], page * crate::layout::PAGE_SIZE as u64)
-        .unwrap(); // unknown node kind
-    drop(file);
+        .collect();
+    leaves.sort_by_key(|&(_, first)| first);
+    leaves
+}
+
+fn write_at(dir: &std::path::Path, offset: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("data.db"))
+        .unwrap()
+        .write_all_at(bytes, offset)
+        .unwrap();
+}
+
+/// A scan that cannot read the next leaf must report it, not end as if the
+/// range were complete; it used to drop the error and stop. A page that does
+/// not decode is `Corruption`, not `Internal` (which means a bug).
+#[test]
+fn scan_over_a_damaged_leaf_reports_corruption() {
+    let dir = TempDir::new().unwrap();
+    let n = 3000u64;
+    let leaves = live_leaves(dir.path(), n);
+    // A leaf in the middle: reached only after moving on from earlier ones.
+    let (page, first_key) = leaves[leaves.len() / 2];
+    write_at(dir.path(), page * crate::layout::PAGE_SIZE as u64, &[0xFF]); // unknown node kind
 
     let db = Db::open(dir.path()).unwrap();
     let t = db.open_tree::<u64, String>("t").unwrap();
@@ -1074,6 +1090,29 @@ fn scan_over_a_damaged_leaf_reports_corruption() {
     }
     assert!(scan.next().is_none(), "the scan ends after the error");
     assert!(matches!(t.get(&first_key), Err(ApiError::Corruption(_))));
+}
+
+/// An entry that cannot be read inside the current leaf ends the scan after
+/// its error; the iterator used to return the same error on every call.
+#[test]
+fn scan_ends_after_an_unreadable_entry() {
+    let dir = TempDir::new().unwrap();
+    let leaves = live_leaves(dir.path(), 3000);
+    let (page, first_key) = leaves[0];
+    assert_eq!(first_key, 0);
+    // Leaf header bytes 6..8 are `values_hi`: past every value's offset, so
+    // each slot reads as outside the value arena.
+    write_at(
+        dir.path(),
+        page * crate::layout::PAGE_SIZE as u64 + 6,
+        &4096u16.to_le_bytes(),
+    );
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let mut scan = t.range_from(&0).unwrap();
+    assert!(matches!(scan.next(), Some(Err(ApiError::Corruption(_)))));
+    assert!(scan.next().is_none(), "the scan ends after the error");
 }
 
 // ---------------------------------------------------------------------------

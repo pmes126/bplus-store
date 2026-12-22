@@ -182,9 +182,14 @@ impl<'a, S: NodeStorage> Iterator for BPlusTreeIter<'a, S> {
         let leaf = self.leaf.as_ref()?;
 
         // Read current entry as owned bytes.
+        // After any error the scan ends: retrying the same position would
+        // fail the same way, forever.
         let key = match leaf.key_at(self.pos) {
             Ok(k) => k,
-            Err(e) => return Some(Err(e.into())),
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e.into()));
+            }
         };
 
         // Check exclusive upper bound.
@@ -197,7 +202,10 @@ impl<'a, S: NodeStorage> Iterator for BPlusTreeIter<'a, S> {
 
         let value = match leaf.value_at(self.pos) {
             Ok(v) => v,
-            Err(e) => return Some(Err(e.into())),
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e.into()));
+            }
         };
 
         // Advance cursor.
