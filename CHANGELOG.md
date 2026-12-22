@@ -33,6 +33,10 @@ are unchanged.
   after the last entry it could read, then ends. An entry that could not be read
   inside a leaf returned the same error on every later call; the scan now ends
   after it too.
+- **The `failpoints` feature did nothing.** It now enables the `fail` crate's
+  failpoints. `tree::commit::try_commit_failure` takes the id of the tree whose
+  commits it fails (`return(<tree id>)`), and a commit it fails frees its staged
+  pages.
 - **Damaged pages were reported as `ApiError::Internal`.** A node page that does
   not decode, a page with an invalid layout or key format, or a metadata page
   that fails its checksum now returns `ApiError::Corruption`; `Internal` is

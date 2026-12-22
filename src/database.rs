@@ -419,6 +419,18 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         (meta.meta_a, meta.meta_b)
     }
 
+    /// Returns the id of the tree named `name`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn tree_id(&self, name: &str) -> TreeId {
+        *self
+            .catalog
+            .read()
+            .unwrap()
+            .by_name
+            .get(name)
+            .expect("tree exists")
+    }
+
     /// Returns the committed root page of the tree named `name`; for testing only.
     #[cfg(test)]
     pub(crate) fn committed_root(&self, name: &str) -> u64 {

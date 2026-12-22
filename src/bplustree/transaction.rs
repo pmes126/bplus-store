@@ -149,6 +149,13 @@ impl WriteTransaction {
             let res = tree.try_commit(&base_version, staged_update);
             match res {
                 Ok(()) | Err(CommitError::RebaseRequired) => {}
+                // A test failpoint before the CAS: nothing was published, so
+                // the staged pages are discarded as after a lost race.
+                Err(CommitError::Injected) => {
+                    tree.epoch_mgr()
+                        .add_reclaim_candidates(0, staged_nodes.drain(..));
+                    return Err(TreeError::Commit(CommitError::Injected));
+                }
                 // Not a lost race: the root may already be published (NotDurable),
                 // so its staged pages are live and must not be freed, and nothing
                 // may be retried on top of it.

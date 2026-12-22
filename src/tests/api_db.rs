@@ -1115,6 +1115,44 @@ fn scan_ends_after_an_unreadable_entry() {
     assert!(scan.next().is_none(), "the scan ends after the error");
 }
 
+/// The commit failpoint fails only the tree it names, changes nothing, and
+/// leaks no page; other trees keep committing, and the tree recovers once the
+/// failpoint is removed.
+#[cfg(feature = "failpoints")]
+#[test]
+fn commit_failpoint_fails_only_the_named_tree() {
+    const FP: &str = "tree::commit::try_commit_failure";
+    let scenario = fail::FailScenario::setup();
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 8).unwrap();
+        let b = db.create_tree::<u64, String>("b", 8).unwrap();
+        for k in 0..100u64 {
+            a.put(&k, &format!("a{k}")).unwrap();
+        }
+        fail::cfg(FP, &format!("return({})", db.tree_id("a"))).unwrap();
+        for k in 100..120u64 {
+            match a.put(&k, &format!("a{k}")) {
+                Err(ApiError::Internal(msg)) => assert!(msg.contains("test injection"), "{msg}"),
+                other => panic!("expected the injected failure, got {other:?}"),
+            }
+            b.put(&k, &format!("b{k}")).unwrap();
+        }
+        fail::remove(FP);
+        a.put(&200, &"a200".to_string()).unwrap();
+
+        assert_eq!(a.len().unwrap(), 101);
+        assert_eq!(a.get(&110).unwrap(), None);
+        assert_eq!(a.get(&200).unwrap(), Some("a200".to_string()));
+        assert_eq!(b.len().unwrap(), 20);
+        drop((a, b));
+        db.close().unwrap();
+    }
+    assert_every_page_accounted(dir.path(), "after injected failures");
+    scenario.teardown();
+}
+
 // ---------------------------------------------------------------------------
 // Multiple named trees
 // ---------------------------------------------------------------------------

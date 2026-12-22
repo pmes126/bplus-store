@@ -50,13 +50,9 @@ bit only in databases that use it.
   dir before opening, excluded from the package, never regenerated), or a CI
   job that builds a generator at the `v1.0.0` tag and opens its output with
   the current code. Needed before the first 1.x change to the read path.
-- [ ] **Working failpoints, then failpoints inside the commit path**, between
-  the node-page flush, the metadata write, and the final flush. Today none take
-  effect: the `failpoints` feature enables `dep:fail` but not `fail/failpoints`,
-  so `fail_point!` compiles to nothing, and no test configures the one failpoint
-  (`tree::commit::try_commit_failure`, before anything is written). Enabling
-  `fail/failpoints` then fails to compile: `fail_point!` returns its closure's
-  value from `try_commit`, and the closure yields `()`, not a `Result`.
+- [ ] **Failpoints inside the commit path**, between the node-page flush, the
+  metadata write, and the final flush. The only failpoint,
+  `tree::commit::try_commit_failure`, fires before anything is written.
 - [ ] **Stricter Clippy lints.** `[workspace.lints.clippy]` (pedantic, nursery)
   has no effect: the crate is not a workspace member, and there is no `[lints]`
   table. Either move it to `[lints.clippy]` and fix the warnings, or remove it.

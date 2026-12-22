@@ -195,6 +195,12 @@ impl Db {
     /// durable. The database (and its lock) is released once every [`Tree`]
     /// handle is dropped too, so tests can reopen the directory in-process.
     /// Makes every later `fdatasync` fail; for testing only.
+    /// Returns the id of tree `name`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn tree_id(&self, name: &str) -> u64 {
+        self.database.tree_id(name)
+    }
+
     /// Returns the pages retired but not yet freed; for testing only.
     #[cfg(test)]
     pub(crate) fn deferred_pages(&self) -> Vec<u64> {

@@ -1631,14 +1631,15 @@ where
         base_version: &BaseVersion,
         new_meta: StagedMetadata,
     ) -> Result<(), CommitError> {
-        #[cfg(any(test, feature = "testing"))]
-        {
-            let injected: Result<(), CommitError> = Ok(());
-            fail::fail_point!("tree::commit::try_commit_failure", |_| {
-                injected = Err(CommitError::Injected);
-                println!("Injected failure in try_commit");
-            });
-            injected?; // returns early if the failpoint was enabled
+        // Fails the commit before anything is published or written. The
+        // action's argument names the tree (`return(<tree id>)`): failpoints
+        // are process-wide, so this lets a test fail one tree's commits while
+        // tests on other trees run in parallel.
+        #[cfg(feature = "failpoints")]
+        if let Some(target) = fail::eval("tree::commit::try_commit_failure", |arg| arg) {
+            if target.as_deref() == Some(self.id.to_string().as_str()) {
+                return Err(CommitError::Injected);
+            }
         }
 
         // The base word captured at transaction start is the compare-exchange expected
