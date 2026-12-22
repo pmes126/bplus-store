@@ -237,6 +237,12 @@ reserved: written as 0 and not read. Node pages carry no checksum, as in LMDB an
 COW never makes a torn page reachable, so checksums would only detect media or
 filesystem damage.
 
+A page read from disk is checked for structure instead (`validate`, in `NoopNodeViewCodec::decode`):
+a known key format, a key block of exactly `key_count` keys, and for a leaf, a slot
+directory ending before the value arena and every value inside the page. A page that
+fails is `ApiError::Corruption`; without the check some damage panicked in the page code,
+and some let a write proceed on top of it. Pages already in the cache are not rechecked.
+
 ### Why slotted pages
 
 Compared with packing `[klen|key|vlen|val]` records back to back:

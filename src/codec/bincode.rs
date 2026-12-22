@@ -194,6 +194,7 @@ impl NoopNodeViewCodec {
             LEAF_NODE_TAG => {
                 // Leaf node
                 let page = LeafPage::from_bytes(buf)
+                    .and_then(|page| page.validate().map(|()| page))
                     .map_err(|e| CodecError::DecodeFailure { msg: e.to_string() })?;
                 Ok(NodeView::Leaf {
                     page: *page,
@@ -203,6 +204,7 @@ impl NoopNodeViewCodec {
             INTERNAL_NODE_TAG => {
                 // Internal node
                 let page = InternalPage::from_bytes(buf)
+                    .and_then(|page| page.validate().map(|()| page))
                     .map_err(|e| CodecError::DecodeFailure { msg: e.to_string() })?;
                 Ok(NodeView::Internal {
                     page: *page,

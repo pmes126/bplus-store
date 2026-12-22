@@ -1092,27 +1092,127 @@ fn scan_over_a_damaged_leaf_reports_corruption() {
     assert!(matches!(t.get(&first_key), Err(ApiError::Corruption(_))));
 }
 
-/// An entry that cannot be read inside the current leaf ends the scan after
-/// its error; the iterator used to return the same error on every call.
-#[test]
-fn scan_ends_after_an_unreadable_entry() {
-    let dir = TempDir::new().unwrap();
-    let leaves = live_leaves(dir.path(), 3000);
-    let (page, first_key) = leaves[0];
-    assert_eq!(first_key, 0);
-    // Leaf header bytes 6..8 are `values_hi`: past every value's offset, so
-    // each slot reads as outside the value arena.
-    write_at(
-        dir.path(),
-        page * crate::layout::PAGE_SIZE as u64 + 6,
-        &4096u16.to_le_bytes(),
-    );
+/// Overwrites `bytes` at `offset` within page `page`.
+fn damage_page(dir: &std::path::Path, page: u64, offset: u64, bytes: &[u8]) {
+    write_at(dir, page * crate::layout::PAGE_SIZE as u64 + offset, bytes);
+}
 
-    let db = Db::open(dir.path()).unwrap();
-    let t = db.open_tree::<u64, String>("t").unwrap();
-    let mut scan = t.range_from(&0).unwrap();
-    assert!(matches!(scan.next(), Some(Err(ApiError::Corruption(_)))));
-    assert!(scan.next().is_none(), "the scan ends after the error");
+/// Every operation on a damaged page must return `Corruption`, never panic.
+/// Pages are validated when read from disk; before, some damage (an unknown
+/// key format, a slot pointing outside the page, a key count larger than the
+/// key block) panicked inside the page code.
+#[test]
+fn damaged_pages_return_corruption_and_never_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    // Leaf header: kind u8, keyfmt u8, key_count u16, key_block_len u16,
+    // values_hi u16, checksum u32; the key block starts at 12, slots after it.
+    // Internal header: kind, keyfmt, key_count, key_block_len, ...
+    let leaf_damage: [(&str, u64, Vec<u8>); 6] = [
+        ("unknown key format", 1, vec![9]),
+        ("key count too large", 2, 600u16.to_le_bytes().to_vec()),
+        ("key block one byte short", 4, vec![]), // filled in below
+        (
+            "values start past the page",
+            6,
+            4096u16.to_le_bytes().to_vec(),
+        ),
+        ("first value runs off the page", 0, vec![]), // filled in below
+        ("first value below the arena", 0, vec![]),   // filled in below
+    ];
+    for (what, offset, bytes) in leaf_damage {
+        let dir = TempDir::new().unwrap();
+        let n = 3000u64;
+        let leaves = live_leaves(dir.path(), n);
+        let (page, first_key) = leaves[leaves.len() / 2];
+        // Read the leaf's header to build the damage that depends on it.
+        let mut header = [0u8; 12];
+        {
+            use std::os::unix::fs::FileExt;
+            std::fs::File::open(dir.path().join("data.db"))
+                .unwrap()
+                .read_exact_at(&mut header, page * crate::layout::PAGE_SIZE as u64)
+                .unwrap();
+        }
+        let block_len = u16::from_le_bytes([header[4], header[5]]);
+        let values_hi = u16::from_le_bytes([header[6], header[7]]);
+        let first_slot = 12 + u64::from(block_len);
+        let (offset, bytes) = match what {
+            "key block one byte short" => (offset, (block_len - 1).to_le_bytes().to_vec()),
+            // slot: val_off u16, val_len u16
+            "first value runs off the page" => (first_slot + 2, 4000u16.to_le_bytes().to_vec()),
+            "first value below the arena" => (first_slot, (values_hi - 1).to_le_bytes().to_vec()),
+            _ => (offset, bytes),
+        };
+        damage_page(dir.path(), page, offset, &bytes);
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let db = Db::open(dir.path()).unwrap();
+            let t = db.open_tree::<u64, String>("t").unwrap();
+            let get = t.get(&first_key);
+            let put = t.put(&first_key, &"x".to_string());
+            let scan: Vec<_> = t.range_from(&0).unwrap().collect();
+            (get, put, scan)
+        }));
+        let Ok((get, put, scan)) = outcome else {
+            panic!("{what}: an operation panicked");
+        };
+        assert!(
+            matches!(get, Err(ApiError::Corruption(_))),
+            "{what}: get {get:?}"
+        );
+        assert!(
+            matches!(put, Err(ApiError::Corruption(_))),
+            "{what}: put {put:?}"
+        );
+        // The scan reads the leaves before the damaged one, then reports it.
+        assert_eq!(scan.len() as u64, first_key + 1, "{what}");
+        assert!(
+            matches!(scan.last(), Some(Err(ApiError::Corruption(_)))),
+            "{what}: scan ended with {:?}",
+            scan.last()
+        );
+    }
+}
+
+/// The same for the root, an internal page: nothing can be read past it.
+#[test]
+fn damaged_internal_page_returns_corruption_and_never_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for (what, offset, bytes) in [
+        ("unknown key format", 1u64, vec![9u8]),
+        ("key count too large", 2, 60_000u16.to_le_bytes().to_vec()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        live_leaves(dir.path(), 3000);
+        let root = database::open::<FilePageStorage, _>(dir.path())
+            .unwrap()
+            .committed_root("t");
+        damage_page(dir.path(), root, offset, &bytes);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let db = Db::open(dir.path()).unwrap();
+            let t = db.open_tree::<u64, String>("t").unwrap();
+            (
+                t.get(&5),
+                t.put(&5, &"x".to_string()),
+                t.range_from(&0).err(),
+            )
+        }));
+        let Ok((get, put, scan)) = outcome else {
+            panic!("{what}: an operation panicked");
+        };
+        assert!(
+            matches!(get, Err(ApiError::Corruption(_))),
+            "{what}: get {get:?}"
+        );
+        assert!(
+            matches!(put, Err(ApiError::Corruption(_))),
+            "{what}: put {put:?}"
+        );
+        assert!(
+            matches!(scan, Some(ApiError::Corruption(_))),
+            "{what}: scan {scan:?}"
+        );
+    }
 }
 
 /// The commit failpoint fails only the tree it names, changes nothing, and

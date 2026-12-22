@@ -55,6 +55,10 @@ pub trait KeyBlockFormat: Send + Sync + 'static {
     /// - Raw: just slice at the entry boundary.
     /// - Raw+Restarts: slice + keep only restart offsets on each side, shifting them relative to side.
     fn split_into(&self, block: &[u8], idx: usize, left_out: &mut Vec<u8>, right_out: &mut Vec<u8>);
+    /// Whether `block` holds exactly `count` well-formed keys and nothing
+    /// else; checked on every page read from disk, so later reads can index
+    /// the block without bounds surprises.
+    fn validate(&self, block: &[u8], count: usize) -> bool;
 }
 
 /// Runtime-configurable enum (handy for `TreeConfig`);

@@ -102,6 +102,50 @@ impl LeafPage {
         })
     }
 
+    /// Checks that the header and slots describe a well-formed page: a known
+    /// key format, a key block of exactly `key_count` keys, a slot directory
+    /// that ends before the value arena, and every value inside the page.
+    /// Run on every page read from disk; a page this code wrote always passes.
+    ///
+    /// # Errors
+    ///
+    /// [`PageError::CorruptedData`] naming the first check that fails.
+    pub fn validate(&self) -> Result<(), PageError> {
+        let bad = |msg: String| Err(PageError::CorruptedData { msg });
+        let Some(fmt) = KeyFormat::from_id(self.keyfmt_id()) else {
+            return bad(format!("unknown key format id {}", self.keyfmt_id()));
+        };
+        let count = self.key_count() as usize;
+        let (keys_end, values_hi) = (self.keys_end(), self.values_hi_usize());
+        let slots_end = keys_end + count * SLOT_SIZE;
+        if slots_end > values_hi || values_hi > BUFFER_SIZE {
+            return bad(format!(
+                "leaf layout: slots end at {slots_end}, values start at {values_hi}"
+            ));
+        }
+        if !fmt.as_dyn().validate(&self.buf[..keys_end], count) {
+            return bad(format!("leaf key block does not hold {count} keys"));
+        }
+        let mut total = 0usize;
+        for i in 0..count {
+            let s = self.read_slot(i)?;
+            let (off, len) = (s.val_off as usize, s.val_len as usize);
+            if off < values_hi || off + len > BUFFER_SIZE {
+                return bad(format!(
+                    "leaf slot {i}: value {off}+{len} outside the arena"
+                ));
+            }
+            total += len;
+        }
+        // compact_values packs every value below BUFFER_SIZE; they must fit.
+        if total > BUFFER_SIZE - slots_end {
+            return bad(format!(
+                "leaf values total {total} bytes, more than the page holds"
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     #[allow(clippy::wrong_self_convention)]
     pub fn to_bytes(&self) -> Result<&[u8; PAGE_SIZE], std::array::TryFromSliceError> {

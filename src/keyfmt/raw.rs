@@ -53,6 +53,20 @@ impl KeyBlockFormat for RawFormat {
     }
 
     #[inline]
+    fn validate(&self, block: &[u8], count: usize) -> bool {
+        let mut off = 0usize;
+        for _ in 0..count {
+            let Some(len) = block.get(off..off + LEN_SIZE) else {
+                return false;
+            };
+            off += LEN_SIZE + u16::from_le_bytes([len[0], len[1]]) as usize;
+            if off > block.len() {
+                return false;
+            }
+        }
+        off == block.len()
+    }
+
     fn count(&self, mut p: &[u8]) -> usize {
         let mut n = 0;
         while p.len() >= LEN_SIZE {

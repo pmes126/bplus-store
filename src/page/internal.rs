@@ -100,6 +100,32 @@ impl InternalPage {
         })
     }
 
+    /// Checks that the header describes a well-formed page: a known key
+    /// format, and a key block of exactly `key_count` keys followed by
+    /// `key_count + 1` child pointers, all inside the page. Run on every page
+    /// read from disk; a page this code wrote always passes.
+    ///
+    /// # Errors
+    ///
+    /// [`PageError::CorruptedData`] naming the first check that fails.
+    pub fn validate(&self) -> Result<(), PageError> {
+        let bad = |msg: String| Err(PageError::CorruptedData { msg });
+        let Some(fmt) = KeyFormat::from_id(self.keyfmt_id()) else {
+            return bad(format!("unknown key format id {}", self.keyfmt_id()));
+        };
+        let count = self.key_count() as usize;
+        if !fits(self.keys_end(), count + 1) {
+            return bad(format!(
+                "internal layout: {count} keys in {} bytes and their children overflow the page",
+                self.keys_end()
+            ));
+        }
+        if !fmt.as_dyn().validate(&self.buf[..self.keys_end()], count) {
+            return bad(format!("internal key block does not hold {count} keys"));
+        }
+        Ok(())
+    }
+
     #[inline]
     #[allow(clippy::wrong_self_convention)]
     pub fn to_bytes(&self) -> Result<&[u8; PAGE_SIZE], std::array::TryFromSliceError> {
