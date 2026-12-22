@@ -1,6 +1,6 @@
 //! Codec traits and error types for encoding and decoding keys, values, and nodes.
 
-pub mod bincode;
+pub mod bincodec;
 pub mod kv;
 
 use thiserror::Error;

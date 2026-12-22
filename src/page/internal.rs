@@ -1,26 +1,30 @@
-//! `page::internal` — slotted internal page with pluggable key-block format.
+//! `page::internal`: slotted internal page with pluggable key-block format.
 //!
-//! Layout (in a `PAGE_SIZE` buffer):
-//! [ header ][ KEY BLOCK ][ CHILDREN ARRAY ][ free ... ]
+//! A 12-byte header, then `buf` (`BUFFER_SIZE` bytes); offsets are relative
+//! to `buf`:
+//!
+//! ```text
+//! [ header ][ KEY BLOCK ][ CHILDREN ][ free ]
+//!           ^ 0          ^ keys_end  ^ children_end
+//!
+//! keys_end     = key_block_len
+//! children_end = keys_end + (key_count + 1) * CHILD_ID_SIZE
+//! ```
+//!
+//! Invariants:
+//! - `key_count` keys and `key_count + 1` children
+//! - `children_end` <= `BUFFER_SIZE`
 
 // Offsets and lengths are stored as u16: every value is bounded by the
 // 4 KB page (PAGE_SIZE is pinned by a compile-time assertion).
 #![allow(clippy::cast_possible_truncation)]
-//             ^ keys_end      ^ children_end
-//!             `keys_end` = HEADER + `key_block_len`
-//!             `children_end` = `keys_end` + (`key_count` + 1) * `CHILD_ID_SIZE`
-//!
-//! Invariants:
-//! - `keys_end` <= `children_start`
-//! - `children_end` <= `BUFFER_SIZE` (offsets are relative to the buffer after the header)
-//! - `key_count` == number of slots
 
 use crate::bplustree::node::NodeId;
-use crate::keyfmt::KeyBlockFormat; // use the trait and resolve by id
-use crate::keyfmt::KeyFormat; // use the trait and resolve by id
+use crate::keyfmt::KeyBlockFormat;
+use crate::keyfmt::KeyFormat;
 use crate::keyfmt::ScratchBuf;
 use crate::keyfmt::raw;
-use crate::keyfmt::resolve_key_format; // you implement: u8 -> &'static dyn KeyBlockFormat
+use crate::keyfmt::resolve_key_format;
 use crate::layout::PAGE_SIZE;
 use crate::page::INTERNAL_NODE_TAG;
 use crate::page::PageError;
@@ -32,15 +36,16 @@ use std::fmt::Debug;
 
 #[inline]
 fn read_u64_le(buf: &[u8]) -> u64 {
-    u64::from_le_bytes(buf.try_into().unwrap()) // <-- read only the 8 bytes at `off`
+    u64::from_le_bytes(buf.try_into().unwrap())
 }
 
 #[inline]
 fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
     let b = v.to_le_bytes();
-    buf[off..off + std::mem::size_of::<u64>()].copy_from_slice(&b); // <-- write only the 8 bytes at `off`
+    buf[off..off + std::mem::size_of::<u64>()].copy_from_slice(&b);
 }
 
+/// The 12-byte internal page header, in its on-disk layout.
 #[repr(C)]
 #[derive(Clone, Copy, AsBytes, FromZeroes, FromBytes, Debug)]
 pub struct Header {
@@ -70,7 +75,8 @@ const KEYS_START: usize = 0;
 const _: () = assert!(std::mem::offset_of!(Header, checksum) == crate::page::PAGE_CHECKSUM_OFFSET);
 const _: () = assert!(HEADER_SIZE == 12);
 
-// Borrowed/mutable view over a leaf page buffer.
+/// An internal page in its on-disk layout, byte for byte (header, then
+/// buffer). `from_bytes` views a page buffer as one without copying.
 #[repr(C)]
 #[derive(Clone, Copy, AsBytes, FromZeroes, FromBytes)]
 pub struct InternalPage {

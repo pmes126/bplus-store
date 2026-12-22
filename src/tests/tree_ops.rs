@@ -555,10 +555,6 @@ fn commits_toggle_metadata_slots_and_increment_txn() {
     assert_eq!(m2.txn_id, last_txn);
 }
 
-// TODO: implement once corrupt-metadata recovery is built.
-#[test]
-fn recovery_picks_latest_valid_metadatapage_when_one_is_corrupt() {}
-
 #[test]
 fn concurrent_writers_retry_until_success() {
     use std::thread;

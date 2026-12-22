@@ -1,15 +1,21 @@
-//! `page::leaf` — slotted leaf page with pluggable key-block format.
+//! `page::leaf`: slotted leaf page with pluggable key-block format.
 //!
-//! Layout (in a `PAGE_SIZE` buffer):
-//!   [ header ][ KEY BLOCK ][ SLOT DIR ][     FREE     ][ VALUE ARENA ↓ from page end ]
-//!    0        ^            ^ `slots_base`                 ^ `values_hi` moves downwards
-//!             `keys_end` = HEADER + `key_block_len`
-//!             `slots_end` = `keys_end` + `key_count` * `SLOT_SIZE`
+//! A 12-byte header, then `buf` (`BUFFER_SIZE` bytes); offsets are relative
+//! to `buf`:
+//!
+//! ```text
+//! [ header ][ KEY BLOCK ][ SLOT DIR ][ free ][ VALUE ARENA ]
+//!           ^ 0          ^ keys_end  ^ slots_end
+//!                                           ^ values_hi (moves down)
+//!
+//! keys_end  = key_block_len
+//! slots_end = keys_end + key_count * SLOT_SIZE
+//! ```
 //!
 //! Invariants:
-//! - `slots_end` <= `values_hi` <= `PAGE_SIZE`
-//! - `key_count` == number of slots
-//! - slot i stores {`val_off`, `val_len`} into VALUE ARENA (values themselves are append-only, compacted lazily)
+//! - `slots_end` <= `values_hi` <= `BUFFER_SIZE`
+//! - slot i stores {`val_off`, `val_len`} of key i's value in the value arena
+//!   (values are appended, and compacted lazily)
 
 // Offsets and lengths are stored as u16: every value is bounded by the
 // 4 KB page (PAGE_SIZE is pinned by a compile-time assertion).
@@ -17,12 +23,11 @@
 
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
-// Hook these to your actual crate paths:
-use crate::keyfmt::KeyBlockFormat; // use the trait and resolve by id
-use crate::keyfmt::KeyFormat; // use the trait and resolve by id
+use crate::keyfmt::KeyBlockFormat;
+use crate::keyfmt::KeyFormat;
 use crate::keyfmt::ScratchBuf;
-use crate::keyfmt::resolve_key_format; // you implement: u8 -> &'static dyn KeyBlockFormat
-use crate::layout::PAGE_SIZE; // const PAGE_SIZE: usize
+use crate::keyfmt::resolve_key_format;
+use crate::layout::PAGE_SIZE;
 use crate::page::LEAF_NODE_TAG;
 use crate::page::PageError;
 
@@ -38,7 +43,7 @@ fn read_u16_le(buf: &[u8], off: usize) -> u16 {
 #[inline]
 fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
     let b = v.to_le_bytes();
-    buf[off..off + 2].copy_from_slice(&b); // <-- write only the 2 bytes at `off`
+    buf[off..off + 2].copy_from_slice(&b);
 }
 
 // Slot directory item at the end of the page.
@@ -52,7 +57,7 @@ pub(crate) const SLOT_SIZE: usize = core::mem::size_of::<LeafSlot>();
 const LEN_SIZE: usize = std::mem::size_of::<u16>();
 const OFF_SIZE: usize = std::mem::size_of::<u16>();
 
-// Borrowed/mutable view over a leaf page buffer.
+/// The 12-byte leaf page header, in its on-disk layout.
 #[repr(C)]
 #[derive(Clone, Copy, AsBytes, FromZeroes, FromBytes, Debug)]
 pub struct Header {
@@ -72,7 +77,8 @@ pub(crate) const BUFFER_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
 /// Offset of the key block in `buf` (which starts after the header).
 const KEYS_START: usize = 0;
 
-// Borrowed/mutable view over a leaf page buffer.
+/// A leaf page in its on-disk layout, byte for byte (header, then buffer).
+/// `from_bytes` views a page buffer as one without copying.
 #[repr(C)]
 #[derive(Clone, Copy, AsBytes, FromZeroes, FromBytes)]
 pub struct LeafPage {
