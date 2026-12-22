@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::sync::{Arc, Mutex};
 
 #[derive(Default, Debug)]
@@ -9,7 +7,7 @@ struct EpochState {
     to_reclaim: Vec<u64>,
 }
 
-/// Simple mock for EpochManager:
+/// Simple mock for `EpochManager`:
 /// - count `advance()` calls
 /// - configurable `oldest_active`
 /// - returns a preset reclaim list

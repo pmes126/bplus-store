@@ -1,4 +1,3 @@
-use crate::codec::KeyCodec;
 use crate::keyfmt::{KeyFormat, ScratchBuf};
 use crate::page::{InternalPage, LeafPage, PageError};
 
@@ -42,15 +41,16 @@ impl NodeView {
     // --- Initialization ---
     #[inline]
     pub fn new_internal(format_id: KeyFormat) -> Self {
-        NodeView::Internal {
+        Self::Internal {
             page: InternalPage::new(format_id),
             page_id: None,
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn new_leaf(format_id: KeyFormat) -> Self {
-        NodeView::Leaf {
+        Self::Leaf {
             page: LeafPage::new(format_id),
             page_id: None,
         }
@@ -58,76 +58,44 @@ impl NodeView {
 
     /// Returns the on-disk page ID, if this node has been read from or written to storage.
     #[inline]
-    pub fn page_id(&self) -> Option<NodeId> {
+    pub const fn page_id(&self) -> Option<NodeId> {
         match self {
-            NodeView::Internal { page_id, .. } | NodeView::Leaf { page_id, .. } => *page_id,
+            Self::Internal { page_id, .. } | Self::Leaf { page_id, .. } => *page_id,
         }
     }
 
     /// Sets the on-disk page ID for this node.
     #[inline]
-    pub fn set_page_id(&mut self, id: NodeId) {
+    pub const fn set_page_id(&mut self, id: NodeId) {
         match self {
-            NodeView::Internal { page_id, .. } | NodeView::Leaf { page_id, .. } => {
+            Self::Internal { page_id, .. } | Self::Leaf { page_id, .. } => {
                 *page_id = Some(id);
             }
         }
     }
 
     #[inline]
-    pub fn is_internal(&self) -> bool {
-        matches!(self, NodeView::Internal { .. })
-    }
-
-    #[inline]
-    pub fn is_leaf(&self) -> bool {
-        matches!(self, NodeView::Leaf { .. })
+    pub const fn is_internal(&self) -> bool {
+        matches!(self, Self::Internal { .. })
     }
 
     // --- Safe downcasting ---
-    pub fn as_leaf(&self) -> Option<&LeafPage> {
-        match self {
-            NodeView::Leaf { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_leaf_mut(&mut self) -> Option<&mut LeafPage> {
-        match self {
-            NodeView::Leaf { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_internal(&self) -> Option<&InternalPage> {
-        match self {
-            NodeView::Internal { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_internal_mut(&mut self) -> Option<&mut InternalPage> {
-        match self {
-            NodeView::Internal { page, .. } => Some(page),
-            _ => None,
-        }
-    }
 
     // --- Operations ---
     // Get the number of keys in the node
     #[inline]
-    pub fn keys_len(&self) -> usize {
+    pub const fn keys_len(&self) -> usize {
         match self {
-            NodeView::Internal { page, .. } => page.key_count() as usize,
-            NodeView::Leaf { page, .. } => page.key_count() as usize,
+            Self::Internal { page, .. } => page.key_count() as usize,
+            Self::Leaf { page, .. } => page.key_count() as usize,
         }
     }
 
     /// Returns the value bytes at index `i` (leaf nodes only).
     pub fn value_bytes_at(&self, i: usize) -> Result<&[u8], NodeViewError> {
         match self {
-            NodeView::Internal { .. } => Err(NodeViewError::WrongKind),
-            NodeView::Leaf { page, .. } => Ok(page.read_value_at(i)?),
+            Self::Internal { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { page, .. } => Ok(page.read_value_at(i)?),
         }
     }
 
@@ -135,8 +103,8 @@ impl NodeView {
     #[inline]
     pub fn child_ptr_at(&self, idx: usize) -> Result<u64, NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.read_child_at(idx)?),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.read_child_at(idx)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
@@ -144,8 +112,8 @@ impl NodeView {
     #[inline]
     pub fn value_at(&self, i: usize) -> Result<Vec<u8>, NodeViewError> {
         match self {
-            NodeView::Internal { .. } => Err(NodeViewError::WrongKind),
-            NodeView::Leaf { page, .. } => Ok(page.read_value_at(i)?.to_vec()),
+            Self::Internal { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { page, .. } => Ok(page.read_value_at(i)?.to_vec()),
         }
     }
 
@@ -154,8 +122,8 @@ impl NodeView {
     pub fn key_at(&self, i: usize) -> Result<Vec<u8>, NodeViewError> {
         let mut scratch = ScratchBuf::new();
         match self {
-            NodeView::Internal { page, .. } => Ok(page.get_key_at(i, &mut scratch)?.to_vec()),
-            NodeView::Leaf { page, .. } => Ok(page.get_key_at(i, &mut scratch)?.to_vec()),
+            Self::Internal { page, .. } => Ok(page.get_key_at(i, &mut scratch)?.to_vec()),
+            Self::Leaf { page, .. } => Ok(page.get_key_at(i, &mut scratch)?.to_vec()),
         }
     }
 
@@ -164,8 +132,8 @@ impl NodeView {
     pub fn key_bytes_at(&self, i: usize) -> Result<&[u8], NodeViewError> {
         let mut scratch = ScratchBuf::new();
         match self {
-            NodeView::Internal { page, .. } => Ok(page.get_key_at(i, &mut scratch)?),
-            NodeView::Leaf { page, .. } => Ok(page.get_key_at(i, &mut scratch)?),
+            Self::Internal { page, .. } => Ok(page.get_key_at(i, &mut scratch)?),
+            Self::Leaf { page, .. } => Ok(page.get_key_at(i, &mut scratch)?),
         }
     }
 
@@ -178,36 +146,19 @@ impl NodeView {
     /// Find the insertion index for a given key. This is using a comparator from the key format
     pub fn lower_bound(&self, probe: &[u8]) -> Result<usize, usize> {
         match self {
-            NodeView::Internal { page, .. } => {
+            Self::Internal { page, .. } => {
                 let mut scratch = ScratchBuf::new();
                 page.lower_bound(probe, &mut scratch)
             }
-            NodeView::Leaf { page, .. } => {
+            Self::Leaf { page, .. } => {
                 let mut scratch = ScratchBuf::new();
                 page.lower_bound(probe, &mut scratch)
-            }
-        }
-    }
-
-    /// Find the insertion index for a given key. Taking a comparator as a parameter
-    pub fn lower_bound_cmp(
-        &self,
-        probe: &[u8],
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        match self {
-            NodeView::Internal { page, .. } => {
-                let mut scratch = ScratchBuf::new();
-                page.lower_bound_cmp(probe, &mut scratch, cmp)
-            }
-            NodeView::Leaf { page, .. } => {
-                let mut scratch = ScratchBuf::new();
-                page.lower_bound_cmp(probe, &mut scratch, cmp)
             }
         }
     }
 
     /// Inserts a key-value pair (leaf) or key-child pointer (internal) into the node.
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         key: &[u8],
@@ -215,11 +166,11 @@ impl NodeView {
         child_ptr: Option<u64>,
     ) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => match child_ptr {
+            Self::Internal { page, .. } => match child_ptr {
                 Some(ptr) => Ok(page.insert_encoded(key, ptr)?),
                 None => Err(NodeViewError::WrongKind),
             },
-            NodeView::Leaf { page, .. } => match value {
+            Self::Leaf { page, .. } => match value {
                 Some(val) => Ok(page.insert_encoded(key, val)?),
                 None => Err(NodeViewError::WrongKind),
             },
@@ -230,8 +181,8 @@ impl NodeView {
     #[inline]
     pub fn insert_at(&mut self, idx: usize, key: &[u8], value: &[u8]) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { .. } => Err(NodeViewError::WrongKind),
-            NodeView::Leaf { page, .. } => Ok(page.insert_at(idx, key, value)?),
+            Self::Internal { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { page, .. } => Ok(page.insert_at(idx, key, value)?),
         }
     }
 
@@ -244,8 +195,8 @@ impl NodeView {
         child_ptr: u64,
     ) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
-            NodeView::Internal { page, .. } => Ok(page.insert_separator(idx, key, child_ptr)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.insert_separator(idx, key, child_ptr)?),
         }
     }
 
@@ -253,8 +204,8 @@ impl NodeView {
     #[inline]
     pub fn replace_at(&mut self, idx: usize, value: &[u8]) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { .. } => Err(NodeViewError::WrongKind),
-            NodeView::Leaf { page, .. } => Ok(page.overwrite_value_at(idx, value)?),
+            Self::Internal { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { page, .. } => Ok(page.overwrite_value_at(idx, value)?),
         }
     }
 
@@ -262,35 +213,35 @@ impl NodeView {
     #[inline]
     pub fn delete_at(&mut self, idx: usize) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.delete_separator(idx)?),
-            NodeView::Leaf { page, .. } => Ok(page.delete_at(idx)?),
+            Self::Internal { page, .. } => Ok(page.delete_separator(idx)?),
+            Self::Leaf { page, .. } => Ok(page.delete_at(idx)?),
         }
     }
 
     /// Get the entry count of the node
     #[inline]
-    pub fn entry_count(&self) -> usize {
+    pub const fn entry_count(&self) -> usize {
         match self {
-            NodeView::Internal { page, .. } => page.key_count() as usize,
-            NodeView::Leaf { page, .. } => page.key_count() as usize,
+            Self::Internal { page, .. } => page.key_count() as usize,
+            Self::Leaf { page, .. } => page.key_count() as usize,
         }
     }
 
     /// Returns the number of data bytes used (keys + slots/children + values), excluding header.
     #[inline]
-    pub fn used_bytes(&self) -> usize {
+    pub const fn used_bytes(&self) -> usize {
         match self {
-            NodeView::Internal { page, .. } => page.used_bytes(),
-            NodeView::Leaf { page, .. } => page.used_bytes(),
+            Self::Internal { page, .. } => page.used_bytes(),
+            Self::Leaf { page, .. } => page.used_bytes(),
         }
     }
 
     /// Returns `true` if both nodes' data can fit within a single page buffer.
     #[inline]
-    pub fn can_merge_physically(&self, other: &NodeView) -> bool {
+    pub const fn can_merge_physically(&self, other: &Self) -> bool {
         let buffer_cap = match self {
-            NodeView::Internal { .. } => crate::page::internal::BUFFER_SIZE,
-            NodeView::Leaf { .. } => crate::page::leaf::BUFFER_SIZE,
+            Self::Internal { .. } => crate::page::internal::BUFFER_SIZE,
+            Self::Leaf { .. } => crate::page::leaf::BUFFER_SIZE,
         };
         self.used_bytes() + other.used_bytes() <= buffer_cap
     }
@@ -303,39 +254,39 @@ impl NodeView {
         pos: usize,
         key: &[u8],
         right_child: u64,
-    ) -> Result<(NodeView, NodeView, Vec<u8>), NodeViewError> {
+    ) -> Result<(Self, Self, Vec<u8>), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => {
+            Self::Internal { page, .. } => {
                 let (left, right, promoted) = page.split_with_separator(pos, key, right_child)?;
-                let half = |page| NodeView::Internal {
+                let half = |page| Self::Internal {
                     page,
                     page_id: None,
                 };
                 Ok((half(left), half(right), promoted))
             }
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Splits the node at `idx`, returning the new right half.
-    pub fn split_off(&mut self, idx: usize) -> Result<NodeView, NodeViewError> {
+    pub fn split_off(&mut self, idx: usize) -> Result<Self, NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => {
+            Self::Internal { page, .. } => {
                 let keyfmt_id = KeyFormat::from_id(page.keyfmt_id())
-                    .ok_or(NodeViewError::UnknownKeyFormat(page.keyfmt_id()))?;
+                    .ok_or_else(|| NodeViewError::UnknownKeyFormat(page.keyfmt_id()))?;
                 let mut new_page = InternalPage::new(keyfmt_id);
                 page.split_off_into(idx, &mut new_page)?;
-                Ok(NodeView::Internal {
+                Ok(Self::Internal {
                     page: new_page,
                     page_id: None,
                 })
             }
-            NodeView::Leaf { page, .. } => {
+            Self::Leaf { page, .. } => {
                 let keyfmt_id = KeyFormat::from_id(page.keyfmt_id())
-                    .ok_or(NodeViewError::UnknownKeyFormat(page.keyfmt_id()))?;
+                    .ok_or_else(|| NodeViewError::UnknownKeyFormat(page.keyfmt_id()))?;
                 let mut new_page = LeafPage::new(keyfmt_id);
                 page.split_off_into(idx, &mut new_page)?;
-                Ok(NodeView::Leaf {
+                Ok(Self::Leaf {
                     page: new_page,
                     page_id: None,
                 })
@@ -346,54 +297,54 @@ impl NodeView {
     /// Replaces the child pointer at `idx` in an internal node.
     pub fn replace_child_at(&mut self, idx: usize, child_ptr: u64) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.replace_child_at(idx, child_ptr)?),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.replace_child_at(idx, child_ptr)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Pops the last key from an internal node (used during splits).
     pub fn pop_key(&mut self) -> Result<Option<Vec<u8>>, NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => {
+            Self::Internal { page, .. } => {
                 if page.key_count() == 0 {
                     return Ok(None);
                 }
                 let mut scratch = ScratchBuf::new();
                 Ok(Some(page.pop_last_key(&mut scratch)?))
             }
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Replaces the key at `idx`.
     pub fn replace_key_at(&mut self, idx: usize, new_key: &[u8]) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.replace_key_at(idx, new_key)?),
-            NodeView::Leaf { page, .. } => Ok(page.replace_key_at(idx, new_key)?),
+            Self::Internal { page, .. } => Ok(page.replace_key_at(idx, new_key)?),
+            Self::Leaf { page, .. } => Ok(page.replace_key_at(idx, new_key)?),
         }
     }
 
     /// Writes the leftmost child pointer of an internal node.
     pub fn write_leftmost_child(&mut self, ptr: u64) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.write_leftmost_child(ptr)?),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.write_leftmost_child(ptr)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Returns the number of child pointers in an internal node.
-    pub fn children_len(&self) -> Result<usize, NodeViewError> {
+    pub const fn children_len(&self) -> Result<usize, NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.key_count() as usize + 1),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.key_count() as usize + 1),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Prepends a key and child pointer to an internal node.
     pub fn push_front(&mut self, key: &[u8], child_ptr: u64) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.push_front(key, child_ptr)?),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.push_front(key, child_ptr)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
@@ -401,35 +352,27 @@ impl NodeView {
     pub fn delete_key_at(&mut self, idx: usize) -> Result<Vec<u8>, NodeViewError> {
         let mut scratch = ScratchBuf::new();
         match self {
-            NodeView::Internal { page, .. } => Ok(page.delete_key_at(idx, &mut scratch)?),
-            NodeView::Leaf { page, .. } => Ok(page.delete_key_at(idx, &mut scratch)?),
-        }
-    }
-
-    /// Inserts a key at `idx` without touching child pointers or values.
-    pub fn insert_key_at(&mut self, idx: usize, key: &[u8]) -> Result<(), NodeViewError> {
-        match self {
-            NodeView::Internal { page, .. } => Ok(page.insert_key_at(idx, key)?),
-            NodeView::Leaf { page, .. } => Ok(page.insert_key_at(idx, key)?),
+            Self::Internal { page, .. } => Ok(page.delete_key_at(idx, &mut scratch)?),
+            Self::Leaf { page, .. } => Ok(page.delete_key_at(idx, &mut scratch)?),
         }
     }
 
     /// Removes the child pointer at `idx` from an internal node.
     pub fn delete_child_at(&mut self, idx: usize) -> Result<(), NodeViewError> {
         match self {
-            NodeView::Internal { page, .. } => Ok(page.delete_child_at(idx)?),
-            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+            Self::Internal { page, .. } => Ok(page.delete_child_at(idx)?),
+            Self::Leaf { .. } => Err(NodeViewError::WrongKind),
         }
     }
 
     /// Merges `other` into `self`. Both nodes must be the same kind.
-    pub fn merge_into(&mut self, other: &NodeView) -> Result<(), NodeViewError> {
+    pub fn merge_into(&mut self, other: &Self) -> Result<(), NodeViewError> {
         match (self, other) {
             (
-                NodeView::Internal {
+                Self::Internal {
                     page: self_page, ..
                 },
-                NodeView::Internal {
+                Self::Internal {
                     page: other_page, ..
                 },
             ) => {
@@ -443,10 +386,10 @@ impl NodeView {
                 Ok(())
             }
             (
-                NodeView::Leaf {
+                Self::Leaf {
                     page: self_page, ..
                 },
-                NodeView::Leaf {
+                Self::Leaf {
                     page: other_page, ..
                 },
             ) => {
@@ -461,43 +404,13 @@ impl NodeView {
             _ => Err(NodeViewError::WrongKind),
         }
     }
-
-    /// Prints the contents of the node for debugging.
-    pub fn view_content<KC, K>(&self) -> Result<(), NodeViewError>
-    where
-        K: std::fmt::Debug,
-        KC: KeyCodec<K>,
-    {
-        match self {
-            NodeView::Internal { page, .. } => {
-                let key_count = page.key_count();
-                let mut scratch = ScratchBuf::new();
-                for i in 0..key_count as usize {
-                    let key = page.get_key_at(i, &mut scratch)?;
-                    let key = KC::decode_key(key);
-                    let child_ptr = page.read_child_at(i + 1)?;
-                    println!("Key {}: {:?}, Child Ptr: {}", i, key, child_ptr);
-                }
-                Ok(())
-            }
-            NodeView::Leaf { page, .. } => {
-                let key_count = page.key_count();
-                let mut scratch = ScratchBuf::new();
-                for i in 0..key_count as usize {
-                    let (k, v) = page.get_kv_at(i, &mut scratch)?;
-                    println!("Key {}: {:?}, Value: {:?}", i, k, v);
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
 impl fmt::Debug for NodeView {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            NodeView::Leaf { page, .. } => page.fmt(f),
-            NodeView::Internal { page, .. } => page.fmt(f),
+            Self::Leaf { page, .. } => page.fmt(f),
+            Self::Internal { page, .. } => page.fmt(f),
         }
     }
 }

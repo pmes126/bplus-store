@@ -58,7 +58,7 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
             stack: Vec::new(),
             leaf: None,
             pos: 0,
-            end: end.map(|e| e.to_vec()),
+            end: end.map(<[u8]>::to_vec),
             done: false,
             pending_err: None,
             _guard: guard,
@@ -88,10 +88,7 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
                 current_id = node.child_ptr_at(child_idx)?;
             } else {
                 // Leaf node.
-                let pos = match node.lower_bound(start) {
-                    Ok(i) => i,
-                    Err(i) => i,
-                };
+                let (Ok(pos) | Err(pos)) = node.lower_bound(start);
                 if pos < node.keys_len() {
                     self.leaf = Some(node);
                     self.pos = pos;
@@ -108,12 +105,9 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
     fn advance_leaf(&mut self) -> Result<(), TreeError> {
         self.leaf = None;
         loop {
-            let frame = match self.stack.pop() {
-                Some(f) => f,
-                None => {
-                    self.done = true;
-                    return Ok(());
-                }
+            let Some(frame) = self.stack.pop() else {
+                self.done = true;
+                return Ok(());
             };
 
             // Re-read the internal node (safe: epoch is pinned).
@@ -168,7 +162,7 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
     }
 }
 
-impl<'a, S: NodeStorage> Iterator for BPlusTreeIter<'a, S> {
+impl<S: NodeStorage> Iterator for BPlusTreeIter<'_, S> {
     type Item = Result<(Vec<u8>, Vec<u8>), TreeError>;
 
     fn next(&mut self) -> Option<Self::Item> {

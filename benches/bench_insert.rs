@@ -263,7 +263,7 @@ fn benchmark_concurrent_writers(c: &mut Criterion) {
                 .map(|t| {
                     let tree = Arc::clone(&tree);
                     thread::spawn(move || {
-                        let base = t as u64 * per_thread;
+                        let base = u64::try_from(t).unwrap() * per_thread;
                         for i in 0..per_thread {
                             tree.put(&(base + i), &format!("val_{}", base + i)).unwrap();
                         }

@@ -42,32 +42,8 @@ pub struct MetadataPage {
     _padding: [u8; PADDING_SIZE],
 }
 
-/// Constructs a [`MetadataPage`] from individual field values.
-pub fn new_metadata_page(
-    root_id: u64,
-    id: u64,
-    txn_id: u64,
-    checksum: u64,
-    height: u64,
-    order: u64,
-    size: u64,
-) -> MetadataPage {
-    MetadataPage {
-        data: Metadata {
-            root_node_id: root_id,
-            id,
-            txn_id,
-            height,
-            order,
-            size,
-            checksum,
-        },
-        _padding: [0; PADDING_SIZE],
-    }
-}
-
 /// Constructs a [`MetadataPage`] by wrapping an existing [`Metadata`] value.
-pub fn new_metadata_page_with_object(meta: &Metadata) -> MetadataPage {
+pub const fn new_metadata_page_with_object(meta: &Metadata) -> MetadataPage {
     MetadataPage {
         data: *meta,
         _padding: [0; PADDING_SIZE],
@@ -79,10 +55,9 @@ impl MetadataPage {
     ///
     /// Returns an error if the buffer is misaligned or the wrong size.
     pub fn from_bytes(buf: &[u8; PAGE_SIZE]) -> Result<&Self, std::io::Error> {
-        MetadataPage::ref_from(buf).ok_or(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Failed to decode MetadataPage",
-        ))
+        Self::ref_from(buf).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Failed to decode MetadataPage")
+        })
     }
 }
 
@@ -90,5 +65,5 @@ impl MetadataPage {
 pub fn calculate_checksum(meta: &MetadataPage) -> u64 {
     let bytes = meta.data.as_bytes();
     let without_checksum = &bytes[..bytes.len() - (std::mem::size_of::<u64>())];
-    crc32c::crc32c(without_checksum) as u64
+    u64::from(crc32c::crc32c(without_checksum))
 }

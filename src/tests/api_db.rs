@@ -1,4 +1,4 @@
-//! Tests for the public embedded API: Db, Tree<K,V>, WriteTxn, RangeIter.
+//! Tests for the public embedded API: Db, Tree<K,V>, `WriteTxn`, `RangeIter`.
 
 use crate::api::{ApiError, Db};
 use crate::database::manifest::reader::ManifestReader;
@@ -230,7 +230,7 @@ fn concurrent_creates_of_one_name_admit_one() {
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|h| h.join().unwrap() as usize)
+            .map(|h| usize::from(h.join().unwrap()))
             .sum();
         assert_eq!(created, 1, "{name}");
     }
@@ -416,7 +416,7 @@ fn a_codec_error_reaches_the_caller_intact() {
         }
         fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
             match bytes.first() {
-                Some(1) => Ok(Record(bytes.to_vec())),
+                Some(1) => Ok(Self(bytes.to_vec())),
                 Some(&v) => Err(DecodeError::new(BadVersion(v))),
                 None => Err(DecodeError::new("empty record")),
             }
@@ -691,7 +691,7 @@ fn delete_long_keys_scattered() {
     // (200- and 400-byte keys: the merge size check left out the separator).
     let n = 4000u32;
     let order: Vec<u32> = (0..n)
-        .map(|s| (s as u64 * 7919 % n as u64) as u32)
+        .map(|s| (u64::from(s) * 7919 % u64::from(n)) as u32)
         .collect();
     for key_len in [16, 64, 100, 200, 400, 1000] {
         delete_all_and_check(key_len, n, &order, 100);
@@ -1092,27 +1092,127 @@ fn scan_over_a_damaged_leaf_reports_corruption() {
     assert!(matches!(t.get(&first_key), Err(ApiError::Corruption(_))));
 }
 
-/// An entry that cannot be read inside the current leaf ends the scan after
-/// its error; the iterator used to return the same error on every call.
-#[test]
-fn scan_ends_after_an_unreadable_entry() {
-    let dir = TempDir::new().unwrap();
-    let leaves = live_leaves(dir.path(), 3000);
-    let (page, first_key) = leaves[0];
-    assert_eq!(first_key, 0);
-    // Leaf header bytes 6..8 are `values_hi`: past every value's offset, so
-    // each slot reads as outside the value arena.
-    write_at(
-        dir.path(),
-        page * crate::layout::PAGE_SIZE as u64 + 6,
-        &4096u16.to_le_bytes(),
-    );
+/// Overwrites `bytes` at `offset` within page `page`.
+fn damage_page(dir: &std::path::Path, page: u64, offset: u64, bytes: &[u8]) {
+    write_at(dir, page * crate::layout::PAGE_SIZE as u64 + offset, bytes);
+}
 
-    let db = Db::open(dir.path()).unwrap();
-    let t = db.open_tree::<u64, String>("t").unwrap();
-    let mut scan = t.range_from(&0).unwrap();
-    assert!(matches!(scan.next(), Some(Err(ApiError::Corruption(_)))));
-    assert!(scan.next().is_none(), "the scan ends after the error");
+/// Every operation on a damaged page must return `Corruption`, never panic.
+/// Pages are validated when read from disk; before, some damage (an unknown
+/// key format, a slot pointing outside the page, a key count larger than the
+/// key block) panicked inside the page code.
+#[test]
+fn damaged_pages_return_corruption_and_never_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    // Leaf header: kind u8, keyfmt u8, key_count u16, key_block_len u16,
+    // values_hi u16, checksum u32; the key block starts at 12, slots after it.
+    // Internal header: kind, keyfmt, key_count, key_block_len, ...
+    let leaf_damage: [(&str, u64, Vec<u8>); 6] = [
+        ("unknown key format", 1, vec![9]),
+        ("key count too large", 2, 600u16.to_le_bytes().to_vec()),
+        ("key block one byte short", 4, vec![]), // filled in below
+        (
+            "values start past the page",
+            6,
+            4096u16.to_le_bytes().to_vec(),
+        ),
+        ("first value runs off the page", 0, vec![]), // filled in below
+        ("first value below the arena", 0, vec![]),   // filled in below
+    ];
+    for (what, offset, bytes) in leaf_damage {
+        let dir = TempDir::new().unwrap();
+        let n = 3000u64;
+        let leaves = live_leaves(dir.path(), n);
+        let (page, first_key) = leaves[leaves.len() / 2];
+        // Read the leaf's header to build the damage that depends on it.
+        let mut header = [0u8; 12];
+        {
+            use std::os::unix::fs::FileExt;
+            std::fs::File::open(dir.path().join("data.db"))
+                .unwrap()
+                .read_exact_at(&mut header, page * crate::layout::PAGE_SIZE as u64)
+                .unwrap();
+        }
+        let block_len = u16::from_le_bytes([header[4], header[5]]);
+        let values_hi = u16::from_le_bytes([header[6], header[7]]);
+        let first_slot = 12 + u64::from(block_len);
+        let (offset, bytes) = match what {
+            "key block one byte short" => (offset, (block_len - 1).to_le_bytes().to_vec()),
+            // slot: val_off u16, val_len u16
+            "first value runs off the page" => (first_slot + 2, 4000u16.to_le_bytes().to_vec()),
+            "first value below the arena" => (first_slot, (values_hi - 1).to_le_bytes().to_vec()),
+            _ => (offset, bytes),
+        };
+        damage_page(dir.path(), page, offset, &bytes);
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let db = Db::open(dir.path()).unwrap();
+            let t = db.open_tree::<u64, String>("t").unwrap();
+            let get = t.get(&first_key);
+            let put = t.put(&first_key, &"x".to_string());
+            let scan: Vec<_> = t.range_from(&0).unwrap().collect();
+            (get, put, scan)
+        }));
+        let Ok((get, put, scan)) = outcome else {
+            panic!("{what}: an operation panicked");
+        };
+        assert!(
+            matches!(get, Err(ApiError::Corruption(_))),
+            "{what}: get {get:?}"
+        );
+        assert!(
+            matches!(put, Err(ApiError::Corruption(_))),
+            "{what}: put {put:?}"
+        );
+        // The scan reads the leaves before the damaged one, then reports it.
+        assert_eq!(scan.len() as u64, first_key + 1, "{what}");
+        assert!(
+            matches!(scan.last(), Some(Err(ApiError::Corruption(_)))),
+            "{what}: scan ended with {:?}",
+            scan.last()
+        );
+    }
+}
+
+/// The same for the root, an internal page: nothing can be read past it.
+#[test]
+fn damaged_internal_page_returns_corruption_and_never_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for (what, offset, bytes) in [
+        ("unknown key format", 1u64, vec![9u8]),
+        ("key count too large", 2, 60_000u16.to_le_bytes().to_vec()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        live_leaves(dir.path(), 3000);
+        let root = database::open::<FilePageStorage, _>(dir.path())
+            .unwrap()
+            .committed_root("t");
+        damage_page(dir.path(), root, offset, &bytes);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let db = Db::open(dir.path()).unwrap();
+            let t = db.open_tree::<u64, String>("t").unwrap();
+            (
+                t.get(&5),
+                t.put(&5, &"x".to_string()),
+                t.range_from(&0).err(),
+            )
+        }));
+        let Ok((get, put, scan)) = outcome else {
+            panic!("{what}: an operation panicked");
+        };
+        assert!(
+            matches!(get, Err(ApiError::Corruption(_))),
+            "{what}: get {get:?}"
+        );
+        assert!(
+            matches!(put, Err(ApiError::Corruption(_))),
+            "{what}: put {put:?}"
+        );
+        assert!(
+            matches!(scan, Some(ApiError::Corruption(_))),
+            "{what}: scan {scan:?}"
+        );
+    }
 }
 
 /// The commit failpoint fails only the tree it names, changes nothing, and
@@ -2065,16 +2165,17 @@ fn crash_and_damage_root(dir: &std::path::Path, fill: u8) -> u64 {
         db.skip_snapshot_on_drop();
         db.committed_root("t")
     };
-    let file = std::fs::OpenOptions::new()
+    let data_file = std::fs::OpenOptions::new()
         .write(true)
         .open(dir.join("data.db"))
         .unwrap();
-    file.write_all_at(
-        &[fill; crate::layout::PAGE_SIZE],
-        root * crate::layout::PAGE_SIZE as u64,
-    )
-    .unwrap();
-    file.sync_all().unwrap();
+    data_file
+        .write_all_at(
+            &[fill; crate::layout::PAGE_SIZE],
+            root * crate::layout::PAGE_SIZE as u64,
+        )
+        .unwrap();
+    data_file.sync_all().unwrap();
     root
 }
 
@@ -2385,6 +2486,8 @@ fn concurrent_writers_with_their_own_handles_lose_nothing() {
     let dir = TempDir::new().unwrap();
     let db = std::sync::Arc::new(Db::open(dir.path()).unwrap());
     db.create_tree::<u64, String>("t", 64).unwrap();
+    // Collected so every thread starts before the first join.
+    #[allow(clippy::needless_collect)]
     let writers: Vec<_> = (0..4u64)
         .map(|w| {
             let db = std::sync::Arc::clone(&db);
@@ -2434,8 +2537,8 @@ fn a_dropped_trees_handle_cannot_damage_another_tree() {
 
         // A surviving handle to the dropped tree must be refused, not write
         // its metadata into pages that now belong to `victim`.
-        assert!(is_dropped(doomed.put(&9999, &"stale".to_string())));
-        assert!(is_dropped(doomed.get(&0)));
+        assert!(is_dropped(&doomed.put(&9999, &"stale".to_string())));
+        assert!(is_dropped(&doomed.get(&0)));
 
         for i in 0..300u64 {
             assert_eq!(
@@ -2456,7 +2559,7 @@ fn a_dropped_trees_handle_cannot_damage_another_tree() {
     assert_eq!(all.len(), 300, "victim intact after reopen");
 }
 
-fn is_dropped<T: std::fmt::Debug>(r: Result<T, crate::api::ApiError>) -> bool {
+fn is_dropped<T: std::fmt::Debug>(r: &Result<T, crate::api::ApiError>) -> bool {
     matches!(r, Err(crate::api::ApiError::TreeDropped))
 }
 
@@ -2473,14 +2576,14 @@ fn every_operation_on_a_dropped_tree_fails() {
     db.drop_tree("t").unwrap();
 
     for handle in [&tree, &other] {
-        assert!(is_dropped(handle.put(&3, &"three".to_string())));
-        assert!(is_dropped(handle.delete(&1)));
-        assert!(is_dropped(handle.get(&1)));
-        assert!(is_dropped(handle.contains_key(&1)));
-        assert!(is_dropped(handle.range(&0, &10).map(|_| ())));
-        assert!(is_dropped(handle.range_from(&0).map(|_| ())));
+        assert!(is_dropped(&handle.put(&3, &"three".to_string())));
+        assert!(is_dropped(&handle.delete(&1)));
+        assert!(is_dropped(&handle.get(&1)));
+        assert!(is_dropped(&handle.contains_key(&1)));
+        assert!(is_dropped(&handle.range(&0, &10).map(|_| ())));
+        assert!(is_dropped(&handle.range_from(&0).map(|_| ())));
     }
-    assert!(is_dropped(staged.commit()));
+    assert!(is_dropped(&staged.commit()));
     assert!(
         db.open_tree::<u64, String>("t").is_err(),
         "the name is gone"
@@ -2529,7 +2632,7 @@ fn a_tree_recreated_under_a_dropped_name_is_independent() {
     let new = db.create_tree::<u64, String>("t", 64).unwrap();
     assert_eq!(new.get(&1).unwrap(), None, "the new tree starts empty");
     new.put(&2, &"new".to_string()).unwrap();
-    assert!(is_dropped(old.get(&2)), "the old handle stays dropped");
+    assert!(is_dropped(&old.get(&2)), "the old handle stays dropped");
     assert_eq!(
         db.open_tree::<u64, String>("t")
             .unwrap()
@@ -2590,20 +2693,17 @@ fn failed_flush_after_publish_is_reported_and_frees_no_live_page() {
 
     // The published root is live; it must not be queued for reuse.
     let root = tree.get_root_id();
-    let queued: Vec<u64> = tree
+    let queued = tree
         .epoch_mgr()
         .get_deferred_pages()
         .into_values()
         .flatten()
-        .collect();
-    assert!(
-        !queued.contains(&root),
-        "published root {root} is queued for reclamation"
-    );
+        .any(|page| page == root);
+    assert!(!queued, "published root {root} is queued for reclamation");
     db.skip_snapshot_on_drop();
 }
 
-fn is_poisoned<T>(r: Result<T, crate::api::ApiError>) -> bool {
+fn is_poisoned<T>(r: &Result<T, crate::api::ApiError>) -> bool {
     matches!(r, Err(crate::api::ApiError::Poisoned(_)))
 }
 
@@ -2629,18 +2729,18 @@ fn failed_fsync_poisons_every_handle_and_reopen_recovers() {
 
         // Every operation on every handle now fails, reads included: they
         // would show state that may not be on disk.
-        assert!(is_poisoned(a.get(&1)));
-        assert!(is_poisoned(a.put(&1, &v)));
-        assert!(is_poisoned(b.get(&1)));
-        assert!(is_poisoned(b.delete(&1)));
-        assert!(is_poisoned(b.range(&0, &10).map(|_| ())));
+        assert!(is_poisoned(&a.get(&1)));
+        assert!(is_poisoned(&a.put(&1, &v)));
+        assert!(is_poisoned(&b.get(&1)));
+        assert!(is_poisoned(&b.delete(&1)));
+        assert!(is_poisoned(&b.range(&0, &10).map(|_| ())));
         let mut txn = b.txn();
         txn.insert(&5000, &v);
-        assert!(is_poisoned(txn.commit()));
-        assert!(is_poisoned(db.open_tree::<u64, String>("a")));
-        assert!(is_poisoned(db.create_tree::<u64, String>("c", 64)));
-        assert!(is_poisoned(db.drop_tree("b")));
-        assert!(is_poisoned(db.rename_tree("b", "d")));
+        assert!(is_poisoned(&txn.commit()));
+        assert!(is_poisoned(&db.open_tree::<u64, String>("a")));
+        assert!(is_poisoned(&db.create_tree::<u64, String>("c", 64)));
+        assert!(is_poisoned(&db.drop_tree("b")));
+        assert!(is_poisoned(&db.rename_tree("b", "d")));
         assert!(matches!(db.close(), Err(crate::api::ApiError::InUse)));
     }
     assert!(
@@ -2693,11 +2793,11 @@ fn failed_manifest_fsync_poisons_the_database() {
                 matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("writing the manifest")),
                 "{name}: {err:?}"
             );
-            assert!(is_poisoned(a.get(&1)), "{name}");
-            assert!(is_poisoned(a.put(&1000, &v)), "{name}");
-            assert!(is_poisoned(db.open_tree::<u64, String>("a")), "{name}");
+            assert!(is_poisoned(&a.get(&1)), "{name}");
+            assert!(is_poisoned(&a.put(&1000, &v)), "{name}");
+            assert!(is_poisoned(&db.open_tree::<u64, String>("a")), "{name}");
             drop(a);
-            assert!(is_poisoned(db.close()), "{name}");
+            assert!(is_poisoned(&db.close()), "{name}");
         }
         assert!(!dir.path().join("freelist.snapshot").exists(), "{name}");
 
@@ -2727,7 +2827,7 @@ fn create_tree_flushes_its_pages_before_the_manifest_record() {
             matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("flushing a new tree's pages")),
             "{err:?}"
         );
-        assert!(is_poisoned(db.close()));
+        assert!(is_poisoned(&db.close()));
     }
     // The record was never written.
     let db = Db::open(dir.path()).unwrap();
@@ -2763,11 +2863,11 @@ fn client_poison_stops_handles_on_other_threads() {
         db.poison("operator abort");
         let acknowledged = writer.join().unwrap();
         assert!(acknowledged > 0);
-        assert!(is_poisoned(db.open_tree::<u64, String>("t")));
+        assert!(is_poisoned(&db.open_tree::<u64, String>("t")));
 
         // The writer's handle is gone, so `db` is the last one: it closes
         // without the snapshot.
-        assert!(is_poisoned(db.close()));
+        assert!(is_poisoned(&db.close()));
         assert!(!dir.path().join("freelist.snapshot").exists());
 
         let db = Db::open(dir.path()).unwrap();
@@ -2786,12 +2886,12 @@ fn close_after_a_poison_writes_no_snapshot() {
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
     tree.put(&1, &"v".to_string()).unwrap();
     db.inject_flush_failure();
-    assert!(is_poisoned(tree.put(&2, &"v".to_string())));
+    assert!(is_poisoned(&tree.put(&2, &"v".to_string())));
     drop(tree);
 
     // The last handle: it closes, but must not persist a freelist that may
     // list pages the durable root still uses.
-    assert!(is_poisoned(db.close()));
+    assert!(is_poisoned(&db.close()));
     assert!(!dir.path().join("freelist.snapshot").exists());
 
     let db = Db::open(dir.path()).unwrap();
@@ -2994,7 +3094,7 @@ fn clean_close_accounts_for_every_page() {
             t.put(&k, &format!("v{k}")).unwrap();
         }
         for k in (0..3_000u64).step_by(7) {
-            t.put(&k, &format!("{:>100}", k)).unwrap();
+            t.put(&k, &format!("{k:>100}")).unwrap();
         }
         assert!(t.height() >= 5, "height {}", t.height());
     }
@@ -3058,7 +3158,7 @@ fn clean_close_accounts_for_every_page() {
                         loop {
                             match t.put(&k, &format!("c{k}")) {
                                 Ok(()) => break,
-                                Err(crate::api::ApiError::TxnAborted) => continue,
+                                Err(crate::api::ApiError::TxnAborted) => {} // retry
                                 Err(e) => panic!("{e}"),
                             }
                         }
@@ -3188,7 +3288,7 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
     let db = Db::open(dir.path()).unwrap();
     match db.drop_tree("a") {
         Err(ApiError::Corruption(msg)) => {
-            assert!(msg.contains("unreadable metadata"), "{msg}")
+            assert!(msg.contains("unreadable metadata"), "{msg}");
         }
         other => panic!("expected the drop to be refused, got {other:?}"),
     }

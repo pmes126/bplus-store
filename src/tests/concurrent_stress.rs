@@ -97,14 +97,13 @@ fn concurrent_put_4_threads() {
                 }
             }
         }
-        if !missing.is_empty() {
-            panic!(
-                "round {round}: {}/{} keys missing or wrong: {:?}",
-                missing.len(),
-                num_threads as u64 * per_thread,
-                &missing[..missing.len().min(30)]
-            );
-        }
+        assert!(
+            missing.is_empty(),
+            "round {round}: {}/{} keys missing or wrong: {:?}",
+            missing.len(),
+            num_threads as u64 * per_thread,
+            &missing[..missing.len().min(30)]
+        );
 
         eprintln!("concurrent_put_4_threads: round {}/{rounds} ok", round + 1);
     }
@@ -140,7 +139,7 @@ fn concurrent_writers_never_walk_reclaimed_pages() {
                         loop {
                             match tree.put(&key, &value) {
                                 Ok(()) => break,
-                                Err(ApiError::TxnAborted) => continue,
+                                Err(ApiError::TxnAborted) => {} // retry
                                 Err(e) => panic!("round {round} thread {t} key {key}: {e}"),
                             }
                         }
@@ -221,7 +220,7 @@ fn retry(mut op: impl FnMut() -> Result<(), ApiError>) {
     loop {
         match op() {
             Ok(()) => return,
-            Err(ApiError::TxnAborted) => continue,
+            Err(ApiError::TxnAborted) => {} // retry
             Err(e) => panic!("{e}"),
         }
     }

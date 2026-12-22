@@ -10,6 +10,23 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-22
+Pages and manifest records damaged on disk are reported as corruption. The API
+and the on-disk format are unchanged.
+
+### Fixed
+- **A page damaged on disk could panic, or be written on top of.** A node page
+  with an unknown key format, a key count or key-block length that does not
+  match its keys, or a value slot outside the page panicked in the page code;
+  some damage to a leaf's value area let a `put` succeed on top of it. Every page
+  read from disk is now checked for structure and returns `ApiError::Corruption`
+  if it fails.
+- A manifest whose key-format id or encoding version is out of range is rejected
+  as corrupt instead of being truncated into another value.
+
+### Removed
+- The unused `bincode` and `bytemuck` dependencies.
+
 ## [1.0.2] - 2026-12-22
 Bug fixes, several found by an external review. The API and the on-disk format
 are unchanged.

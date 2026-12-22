@@ -1,3 +1,6 @@
+// Test fixtures cast small generated counts and indices between integer types.
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+
 #[cfg(test)]
 pub mod api_db;
 #[cfg(test)]

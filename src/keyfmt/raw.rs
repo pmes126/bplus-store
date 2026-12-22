@@ -1,4 +1,4 @@
-//! [ u16_le klen | k bytes ] repeated
+//! [ `u16_le` klen | k bytes ] repeated
 
 use smallvec::SmallVec;
 
@@ -28,7 +28,7 @@ fn build_offset_table(block: &[u8]) -> OffsetTable {
         if off + need > block.len() {
             break;
         }
-        offsets.push(off as u16);
+        offsets.push(u16::try_from(off).expect("key block offsets fit in a page"));
         off += need;
     }
     offsets
@@ -53,6 +53,20 @@ impl KeyBlockFormat for RawFormat {
     }
 
     #[inline]
+    fn validate(&self, block: &[u8], count: usize) -> bool {
+        let mut off = 0usize;
+        for _ in 0..count {
+            let Some(len) = block.get(off..off + LEN_SIZE) else {
+                return false;
+            };
+            off += LEN_SIZE + u16::from_le_bytes([len[0], len[1]]) as usize;
+            if off > block.len() {
+                return false;
+            }
+        }
+        off == block.len()
+    }
+
     fn count(&self, mut p: &[u8]) -> usize {
         let mut n = 0;
         while p.len() >= LEN_SIZE {
@@ -91,7 +105,7 @@ impl KeyBlockFormat for RawFormat {
         let mut lo = 0usize;
         let mut hi = offsets.len();
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = usize::midpoint(lo, hi);
             let k = key_at_offset(block, offsets[mid] as usize);
             match k.cmp(needle) {
                 core::cmp::Ordering::Less => lo = mid + 1,
@@ -100,54 +114,6 @@ impl KeyBlockFormat for RawFormat {
             }
         }
         Err(lo)
-    }
-
-    /// Seek for `needle` in the `block`, returning `Ok(idx)` if found, or `Err(insert_idx)` if not
-    /// found with the insertion index. Uses the provided comparator.
-    fn seek_with_cmp(
-        &self,
-        block: &[u8],
-        needle: &[u8],
-        _scratch: &mut ScratchBuf,
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        let offsets = build_offset_table(block);
-        let mut lo = 0usize;
-        let mut hi = offsets.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let k = key_at_offset(block, offsets[mid] as usize);
-            match cmp(k, needle) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => return Ok(mid),
-            }
-        }
-        Err(lo)
-    }
-
-    #[inline]
-    fn get_insert_delta(
-        &self,
-        blk: &[u8],
-        idx: usize,
-        new_key: &[u8],
-        _sc: &mut ScratchBuf,
-    ) -> isize {
-        let new_len = LEN_SIZE + new_key.len();
-        let old_len = if idx < self.count(blk) {
-            let r = self.entry_range(blk, idx);
-            r.end - r.start
-        } else {
-            0
-        };
-        new_len as isize - old_len as isize
-    }
-
-    #[inline]
-    fn get_delete_delta(&self, blk: &[u8], idx: usize, _sc: &mut ScratchBuf) -> isize {
-        let r = self.entry_range(blk, idx);
-        -(r.end as isize - r.start as isize)
     }
 
     fn insert_plan(
@@ -161,7 +127,11 @@ impl KeyBlockFormat for RawFormat {
         let n = Self.count(block);
         let start = Self::entry_start(block, idx.min(n)); // append if idx == n
         let mut bytes = Vec::with_capacity(2 + new_key.len());
-        bytes.extend_from_slice(&(new_key.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(
+            &u16::try_from(new_key.len())
+                .expect("keys are at most MAX_KEY_LEN")
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(new_key);
         (start..start, bytes) // Δk = bytes.len()
     }
@@ -187,27 +157,19 @@ impl KeyBlockFormat for RawFormat {
     ) -> (std::ops::Range<usize>, Vec<u8>) {
         let r = self.entry_range(block, idx);
         let mut bytes = Vec::with_capacity(2 + new_key.len());
-        bytes.extend_from_slice(&(new_key.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(
+            &u16::try_from(new_key.len())
+                .expect("keys are at most MAX_KEY_LEN")
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(new_key);
         (r, bytes)
     }
 
-    fn adjust_after_splice(
-        &self,
-        _block_final: &mut [u8],
-        _splice_at: usize,
-        _delta: isize,
-        _idx: usize,
-    ) {
-        // Raw has no metadata to adjust.
-    }
-
     #[inline]
     fn decode_at<'s>(&self, blk: &'s [u8], i: usize, _scratch: &mut ScratchBuf) -> &'s [u8] {
-        //fn decode_at(&self, blk: &[u8], i: usize, _scratch: &mut ScratchBuf) -> &[u8] {
         let r = self.entry_range(blk, i);
-        // SAFETY: caller holds block; we return a subslice into it
-        unsafe { &*(&blk[r.start + LEN_SIZE..r.end] as *const [u8]) }
+        &blk[r.start + LEN_SIZE..r.end]
     }
 
     #[inline]

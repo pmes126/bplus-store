@@ -13,10 +13,16 @@ These are the commands CI runs (`.github/workflows/ci.yml`), with `RUSTFLAGS=-Dw
 ```bash
 cargo fmt --check
 cargo check --all-targets
-cargo clippy --all-targets -- -A clippy::enum_variant_names
+cargo clippy --all-targets
 cargo test --tests
 cargo bench --no-run
 ```
+
+## Lints
+
+Clippy runs with the `pedantic` and `nursery` groups (`[lints.clippy]` in `Cargo.toml`).
+Allow a lint only where it is wrong for the code, as narrowly as possible, with the reason
+next to the `allow`.
 
 ## Tests
 

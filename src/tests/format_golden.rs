@@ -11,7 +11,7 @@
 use crate::api::{KeyCodec, KeyEncodingId, ValueCodec};
 use crate::database::manifest::ManifestRec;
 use crate::database::manifest::writer::ManifestWriter;
-use crate::database::metadata::new_metadata_page;
+use crate::database::metadata::{Metadata, new_metadata_page_with_object};
 use crate::database::superblock::write_freepages_snapshot;
 use crate::keyfmt::KeyFormat;
 use crate::keyfmt::raw::RawFormat;
@@ -66,7 +66,15 @@ fn metadata_slot() {
     let storage = FilePageStorage::open(dir.path().join("data.db")).unwrap();
     // root 7, tree id 3, txn 5, height 1, order 64, size 0; the checksum
     // field is filled in by write_metadata.
-    let mut page = new_metadata_page(7, 3, 5, 0, 1, 64, 0);
+    let mut page = new_metadata_page_with_object(&Metadata {
+        root_node_id: 7,
+        id: 3,
+        txn_id: 5,
+        height: 1,
+        order: 64,
+        size: 0,
+        checksum: 0,
+    });
     MetadataManager::write_metadata(&storage, 2, &mut page).unwrap();
     let mut buf = [0u8; PAGE_SIZE];
     storage.read_page(2, &mut buf).unwrap();

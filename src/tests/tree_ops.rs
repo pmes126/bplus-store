@@ -18,7 +18,7 @@ fn k(i: u64) -> [u8; 8] {
 
 /// Returns the test value string for key `i`.
 fn v_str(i: u64) -> String {
-    format!("value_{}", i)
+    format!("value_{i}")
 }
 
 /// Returns the test value for key `i` as raw bytes.
@@ -80,7 +80,7 @@ fn commit_and_load_tree() -> Result<()> {
 
     for i in 0..iterations {
         let res = tree.search(k(i))?;
-        assert!(res.is_some(), "Committed tree should have key {}", i);
+        assert!(res.is_some(), "Committed tree should have key {i}");
     }
 
     let loaded = load_tree(&dir)?;
@@ -91,12 +91,11 @@ fn commit_and_load_tree() -> Result<()> {
 
     for i in 0..iterations {
         let res = loaded.search(k(i))?;
-        assert!(res.is_some(), "Loaded tree should have key {}", i);
+        assert!(res.is_some(), "Loaded tree should have key {i}");
         assert_eq!(
             res.unwrap(),
             v_bytes(i),
-            "Loaded tree should have the correct value for key {}",
-            i
+            "Loaded tree should have the correct value for key {i}"
         );
     }
     Ok(())
@@ -163,8 +162,8 @@ fn write_and_read_multiple_string_as_key() -> Result<(), anyhow::Error> {
     let mut root_id = tree.get_root_id();
 
     for i in 0..order - 1 {
-        let key = format!("key_{:04}", i); // zero-pad for lexicographic ordering
-        let value = format!("value_{}", i);
+        let key = format!("key_{i:04}"); // zero-pad for lexicographic ordering
+        let value = format!("value_{i}");
         let res = tree.insert_with_root(key.as_bytes(), value.as_bytes(), root_id);
         assert!(res.is_ok(), "Insert should succeed");
         root_id = res.unwrap().new_root_id;
@@ -173,8 +172,8 @@ fn write_and_read_multiple_string_as_key() -> Result<(), anyhow::Error> {
         assert_eq!(res.unwrap(), value.as_bytes(), "Value should match");
     }
     for i in 0..order - 1 {
-        let key = format!("key_{:04}", i);
-        let value = format!("value_{}", i);
+        let key = format!("key_{i:04}");
+        let value = format!("value_{i}");
         let res = tree.search_with_root(&key.as_bytes(), root_id)?;
         assert!(res.is_some(), "Value should still be present");
         assert_eq!(res.unwrap(), value.as_bytes(), "Value should match");
@@ -251,8 +250,7 @@ fn write_and_delete_lockstep() -> Result<(), anyhow::Error> {
         root_id = res.unwrap().new_root_id;
         assert!(
             tree.search_with_root(&k(i), root_id)?.is_none(),
-            "Key {} should be gone after deletion",
-            i
+            "Key {i} should be gone after deletion"
         );
         if bound == i + 1 {
             return Ok(());
@@ -260,8 +258,7 @@ fn write_and_delete_lockstep() -> Result<(), anyhow::Error> {
         let key_rand = rand::thread_rng().gen_range(i + 1..bound);
         assert!(
             tree.search_with_root(&k(key_rand), root_id)?.is_some(),
-            "Key {} should still be present",
-            key_rand
+            "Key {key_rand} should still be present"
         );
     }
     Ok(())
@@ -288,8 +285,7 @@ fn write_and_delete_values() -> Result<(), anyhow::Error> {
         root_id = r.new_root_id;
         assert!(
             tree.search_with_root(&k(i), root_id)?.is_none(),
-            "Key {} should be gone after deletion",
-            i
+            "Key {i} should be gone after deletion"
         );
     }
 
@@ -307,8 +303,7 @@ fn write_and_delete_values() -> Result<(), anyhow::Error> {
     for i in 0..order * multiplier {
         assert!(
             tree.search(k(i))?.is_none(),
-            "Key {} should be absent after full deletion + commit",
-            i
+            "Key {i} should be absent after full deletion + commit"
         );
     }
     Ok(())
@@ -334,7 +329,7 @@ fn write_and_delete_values_random() -> Result<(), anyhow::Error> {
     for i in values_to_delete {
         let res = tree.delete_with_root(&k(i), root_id)?;
         root_id = res.new_root_id;
-        assert!(tree.search(k(i))?.is_none(), "Key {} should be gone", i);
+        assert!(tree.search(k(i))?.is_none(), "Key {i} should be gone");
     }
     Ok(())
 }
@@ -542,7 +537,7 @@ fn commits_toggle_metadata_slots_and_increment_txn() {
             };
             match tree.try_commit(&base, staged) {
                 Ok(()) => break,
-                Err(CommitError::RebaseRequired) => continue,
+                Err(CommitError::RebaseRequired) => {} // retry
                 Err(e) => panic!("unexpected error: {e:?}"),
             }
         }
@@ -573,6 +568,8 @@ fn concurrent_writers_retry_until_success() {
     let iterations = 250;
     let tree = make_tree(&dir, order).expect("create tree");
 
+    // Collected so every thread starts before the first join.
+    #[allow(clippy::needless_collect)]
     let threads: Vec<_> = (0..num_threads)
         .map(|tid| {
             let t = tree.clone();
@@ -587,12 +584,12 @@ fn concurrent_writers_retry_until_success() {
                         let base = BaseVersion {
                             base_word: t.base_word(),
                         };
-                        match t.try_commit(&base, staged.clone()) {
+                        match t.try_commit(&base, staged) {
                             Ok(()) => {
                                 ok += 1;
                                 break;
                             }
-                            Err(CommitError::RebaseRequired) => continue,
+                            Err(CommitError::RebaseRequired) => {} // retry
                             Err(e) => panic!("unexpected IO error: {e:?}"),
                         }
                     }
@@ -852,8 +849,7 @@ fn cache_concurrent_read_write() -> Result<()> {
                             .unwrap_or_else(|| panic!("key {i} missing"));
                         assert!(
                             val == v_bytes(i) || val == format!("upd_{i}").into_bytes(),
-                            "unexpected value for key {i}: {:?}",
-                            val
+                            "unexpected value for key {i}: {val:?}"
                         );
                         reads += 1;
                     }

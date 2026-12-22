@@ -1,11 +1,12 @@
 //! Storage abstractions for the B+ tree engine.
 //!
-//! Defines [`PageStorage`], [`NodeStorage`], and [`HasEpoch`] — the three traits
-//! that all concrete storage backends must implement.
+//! Defines [`PageStorage`] and [`NodeStorage`], the traits every storage
+//! backend implements.
 
 use crate::bplustree::{NodeId, NodeView};
 use crate::codec::CodecError;
 use crate::layout::PAGE_SIZE;
+#[cfg(test)]
 use crate::storage::epoch::EpochManager;
 
 use std::path::Path;
@@ -35,9 +36,9 @@ pub enum StorageError {
     Invariant(&'static str),
 }
 
-/// Provides access to the shared [`EpochManager`] owned by a storage instance.
+/// Gives test helpers the epoch manager of a storage they are generic over.
+#[cfg(test)]
 pub trait HasEpoch {
-    /// Returns a reference to the epoch manager.
     fn epoch_mgr(&self) -> &std::sync::Arc<EpochManager>;
 }
 
@@ -65,9 +66,6 @@ pub trait PageStorage {
 
     /// Frees a page ID for future reuse
     fn free_page(&self, page_id: u64) -> Result<(), std::io::Error>;
-
-    /// Closes the storage, flushing any pending writes.
-    fn close(&self) -> Result<(), std::io::Error>;
 
     /// Sets the next page ID to use for allocation.
     fn set_next_page_id(&self, next_page_id: u64) -> Result<(), std::io::Error>;

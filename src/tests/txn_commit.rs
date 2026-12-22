@@ -18,7 +18,7 @@ fn k(i: u64) -> [u8; 8] {
 
 /// Returns the value string for key `i`.
 fn v_str(i: u64) -> String {
-    format!("value_{}", i)
+    format!("value_{i}")
 }
 
 /// Returns the value for key `i` as raw bytes.

@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
                 let mut misses = 0u64;
                 while !d.load(Ordering::Relaxed) {
                     for url in URLS {
-                        match t.get(&url.to_string()) {
+                        match t.get(&(*url).to_string()) {
                             Ok(Some(body)) => {
                                 assert!(!body.is_empty(), "stored body should not be empty");
                                 hits += 1;
@@ -99,6 +99,8 @@ fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(10))
         .build()?;
 
+    // Collected so every thread starts before the first join.
+    #[allow(clippy::needless_collect)]
     let writers: Vec<_> = (0..NUM_WRITERS)
         .map(|wid| {
             let t = Arc::clone(&tree);
@@ -150,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     // Final verification: every URL that was successfully fetched should
     // be readable and non-empty.
     for url in URLS {
-        if let Some(body) = tree.get(&url.to_string())? {
+        if let Some(body) = tree.get(&(*url).to_string())? {
             assert!(!body.is_empty(), "{url} body should not be empty");
         }
     }

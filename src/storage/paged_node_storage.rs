@@ -16,10 +16,10 @@
 use crate::bplustree::NodeView;
 use crate::codec::bincode::NoopNodeViewCodec;
 use crate::layout::PAGE_SIZE;
-use crate::storage::epoch::EpochManager;
-use crate::storage::{HasEpoch, NodeStorage, PageStorage, StorageError};
+use crate::storage::{NodeStorage, PageStorage, StorageError};
 
 use quick_cache::sync::Cache;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,61 +37,32 @@ pub const DEFAULT_CACHE_CAPACITY: usize = 16_384;
 /// reclaimed by epoch-based GC (and may be reallocated).
 pub struct PagedNodeStorage<S: PageStorage> {
     store: Arc<S>,
-    epoch_mgr: Arc<EpochManager>,
     cache: Cache<u64, NodeView>,
 }
 
-impl<S: PageStorage + Send + Sync + 'static> HasEpoch for PagedNodeStorage<S> {
-    fn epoch_mgr(&self) -> &Arc<EpochManager> {
-        &self.epoch_mgr
-    }
-}
-
 impl<S: PageStorage + Send + Sync + 'static> PagedNodeStorage<S> {
-    /// Opens (or creates) a [`PagedNodeStorage`] from the given data path.
-    ///
-    /// Creates its own [`EpochManager`]. Used by standalone callers (tests,
-    /// benchmarks) that don't go through [`Database`][crate::database::Database].
-    /// Uses [`DEFAULT_CACHE_CAPACITY`].
-    pub fn new<P: AsRef<Path>>(storage_path: P, _manifest_path: P) -> Result<Self, std::io::Error> {
-        Ok(Self {
-            store: Arc::new(S::open(storage_path)?),
-            epoch_mgr: Arc::new(EpochManager::new()),
-            cache: Cache::new(DEFAULT_CACHE_CAPACITY),
-        })
+    /// Opens (or creates) the data file at `storage_path`, for tests that do
+    /// not go through [`Database`][crate::database::Database].
+    #[cfg(test)]
+    pub fn new<P: AsRef<Path>>(storage_path: P) -> Result<Self, std::io::Error> {
+        Ok(Self::from_parts(Arc::new(S::open(storage_path)?)))
     }
 
-    /// Wraps a shared [`PageStorage`] with a shared epoch manager.
-    ///
-    /// Uses [`DEFAULT_CACHE_CAPACITY`]. For custom capacity, use [`from_parts_with_capacity`].
-    pub fn from_parts(store: Arc<S>, epoch_mgr: Arc<EpochManager>) -> Self {
-        Self::from_parts_with_capacity(store, epoch_mgr, DEFAULT_CACHE_CAPACITY)
+    /// Wraps a shared [`PageStorage`], with [`DEFAULT_CACHE_CAPACITY`]. For
+    /// another capacity, use [`from_parts_with_capacity`](Self::from_parts_with_capacity).
+    pub fn from_parts(store: Arc<S>) -> Self {
+        Self::from_parts_with_capacity(store, DEFAULT_CACHE_CAPACITY)
     }
 
-    /// Wraps a shared [`PageStorage`] with a shared epoch manager and explicit cache capacity.
+    /// Wraps a shared [`PageStorage`] with an explicit cache capacity.
     ///
     /// `capacity` is the maximum number of pages held in the cache.
     /// Each page is ~4 KB, so total memory ≈ `capacity × PAGE_SIZE`.
-    pub fn from_parts_with_capacity(
-        store: Arc<S>,
-        epoch_mgr: Arc<EpochManager>,
-        capacity: usize,
-    ) -> Self {
+    pub fn from_parts_with_capacity(store: Arc<S>, capacity: usize) -> Self {
         Self {
             store,
-            epoch_mgr,
             cache: Cache::new(capacity),
         }
-    }
-
-    /// Returns a reference to the underlying page storage.
-    pub fn page_storage(&self) -> &S {
-        &self.store
-    }
-
-    /// Returns the shared [`Arc`] handle to the underlying page storage.
-    pub fn page_storage_shared(&self) -> Arc<S> {
-        Arc::clone(&self.store)
     }
 }
 

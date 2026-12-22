@@ -4,7 +4,7 @@ use thiserror::Error;
 use zerocopy::AsBytes;
 
 use crate::database::metadata::{
-    Metadata, MetadataPage, calculate_checksum, new_metadata_page, new_metadata_page_with_object,
+    Metadata, MetadataPage, calculate_checksum, new_metadata_page_with_object,
 };
 use crate::layout::PAGE_SIZE;
 use crate::storage::PageStorage;
@@ -84,21 +84,6 @@ impl MetadataManager {
         })
     }
 
-    /// Returns the metadata with the higher transaction ID without validating the checksum.
-    pub fn get_metadata<S: PageStorage>(
-        storage: &S,
-        meta_a: u64,
-        meta_b: u64,
-    ) -> Result<Metadata, MetadataError> {
-        let meta0 = Self::read_metadata(storage, meta_a)?;
-        let meta1 = Self::read_metadata(storage, meta_b)?;
-        if meta0.data.txn_id >= meta1.data.txn_id {
-            Ok(meta0.data)
-        } else {
-            Ok(meta1.data)
-        }
-    }
-
     /// Writes a pre-built [`Metadata`] object to `slot`, calculating its checksum first.
     pub fn commit_metadata_with_object<S: PageStorage>(
         storage: &S,
@@ -107,28 +92,5 @@ impl MetadataManager {
     ) -> Result<(), MetadataError> {
         let mut metadata_page = new_metadata_page_with_object(metadata);
         Self::write_metadata(storage, slot, &mut metadata_page)
-    }
-
-    /// Allocates two metadata pages and writes initial metadata to both.
-    #[allow(dead_code)]
-    fn bootstrap_metadata<S: PageStorage>(
-        storage: &S,
-        id: u64,
-        order: u64,
-    ) -> Result<(u64, u64, Metadata), MetadataError> {
-        let initial_txn_id = 1;
-        let meta_a = storage.allocate_page()?;
-        let meta_b = storage.allocate_page()?;
-        let root_node_id = storage.allocate_page()?;
-
-        let mut metadata_page_a =
-            new_metadata_page(root_node_id, id, initial_txn_id, 0, 1, order, 0);
-        let mut metadata_page_b =
-            new_metadata_page(root_node_id, id, initial_txn_id - 1, 0, 1, order, 0);
-
-        Self::write_metadata(storage, meta_a, &mut metadata_page_a)?;
-        Self::write_metadata(storage, meta_b, &mut metadata_page_b)?;
-
-        Ok((meta_a, meta_b, metadata_page_a.data))
     }
 }

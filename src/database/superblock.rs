@@ -13,8 +13,6 @@ pub const SUPERBLOCK_MAGIC: u32 = u32::from_le_bytes(*b"SUPR");
 pub const SUPERBLOCK_VERSION: u32 = 2;
 const SUPERBLOCK_SIZE: usize = std::mem::size_of::<Superblock>();
 
-/// `compat_flags` bits this build understands. None are defined yet.
-pub const KNOWN_COMPAT_FLAGS: u64 = 0;
 /// `incompat_flags` bits this build understands. None are defined yet.
 pub const KNOWN_INCOMPAT_FLAGS: u64 = 0;
 
@@ -154,10 +152,9 @@ const _: () = assert!(SUPERBLOCK_CRC_OFFSET == 40);
 impl Superblock {
     /// Interprets a fixed-size buffer as a [`Superblock`] reference.
     pub fn from_bytes(buf: &[u8; SUPERBLOCK_SIZE]) -> Result<&Self, std::io::Error> {
-        Superblock::ref_from(buf).ok_or(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Failed to decode Superblock",
-        ))
+        Self::ref_from(buf).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Failed to decode Superblock")
+        })
     }
 
     /// Computes the CRC-32C over the superblock fields that precede the
@@ -217,10 +214,12 @@ impl Superblock {
 impl FreeListSnapshotHeader {
     /// Interprets a fixed-size buffer as a [`FreeListSnapshotHeader`] reference.
     pub fn from_bytes(buf: &[u8; FREELIST_SNAPSHOT_HEADER_SIZE]) -> Result<&Self, std::io::Error> {
-        FreeListSnapshotHeader::ref_from(buf).ok_or(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Failed to decode FreeListSnapshotHeader",
-        ))
+        Self::ref_from(buf).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Failed to decode FreeListSnapshotHeader",
+            )
+        })
     }
 
     /// Validates the magic number and version of this freelist snapshot header.

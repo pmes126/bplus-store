@@ -29,10 +29,10 @@ pub enum KeyEncodingId {
 impl fmt::Display for KeyEncodingId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            KeyEncodingId::BeU64 => "be_u64",
-            KeyEncodingId::BeI64 => "be_i64",
-            KeyEncodingId::Utf8 => "utf8",
-            KeyEncodingId::RawBytes => "raw",
+            Self::BeU64 => "be_u64",
+            Self::BeI64 => "be_i64",
+            Self::Utf8 => "utf8",
+            Self::RawBytes => "raw",
         })
     }
 }
