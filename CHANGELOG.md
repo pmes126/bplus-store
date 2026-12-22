@@ -24,6 +24,9 @@ and the on-disk format are unchanged.
 - A manifest whose key-format id or encoding version is out of range is rejected
   as corrupt instead of being truncated into another value.
 
+### Removed
+- The unused `bincode` and `bytemuck` dependencies.
+
 ## [1.0.2] - 2026-12-22
 Bug fixes, several found by an external review. The API and the on-disk format
 are unchanged.

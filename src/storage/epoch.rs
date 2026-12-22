@@ -332,7 +332,7 @@ mod tests {
         assert!(safe >= *epochs.last().unwrap());
 
         let reclaimed = mgr.reclaim(safe);
-        assert!(reclaimed.len() == epochs.len() - 1);
+        assert_eq!(reclaimed.len(), epochs.len() - 1);
     }
 
     #[test]

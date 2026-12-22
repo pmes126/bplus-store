@@ -761,7 +761,7 @@ mod tests {
             let mut expect_keys: Vec<Vec<u8>> = (0..filled)
                 .map(|i| page.get_key_at(i, scratch).unwrap().to_vec())
                 .collect();
-            expect_keys.insert(pos, new_key.clone());
+            expect_keys.insert(pos, new_key);
             let mut expect_children: Vec<u64> = (0..=filled)
                 .map(|i| page.read_child_at(i).unwrap())
                 .collect();
