@@ -104,11 +104,6 @@ impl InternalPage {
     // --- header accessors ---
 
     #[inline]
-    pub fn kind(&self) -> u8 {
-        self.header.kind
-    }
-
-    #[inline]
     pub fn key_count(&self) -> u16 {
         self.header.key_count
     }
@@ -177,9 +172,6 @@ impl InternalPage {
     }
 
     // Return the keyfmt_id of this page's header as a u8, for use in the manifest and page header.
-    pub fn key_fmt_id(&self) -> u8 {
-        self.keyfmt_id()
-    }
 
     // Lightweight view for calling the format
     fn key_run<'s>(&'s self) -> PageKeyRun<'s> {
@@ -195,18 +187,8 @@ impl InternalPage {
         self.key_run().seek(key_enc, scratch)
     }
 
-    /// Lower bound on encoded key bytes; returns insertion index.
-    pub fn lower_bound_cmp(
-        &self,
-        key_enc: &[u8],
-        scratch: &mut ScratchBuf,
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        self.key_fmt()
-            .seek_with_cmp(self.key_block(), key_enc, scratch, cmp)
-    }
-
     /// Find slot for encoded key bytes; returns Result(idx existing, idx insertion).
+    #[cfg(test)]
     pub fn find_slot(&self, key_enc: &[u8], scratch: &mut ScratchBuf) -> Result<usize, usize> {
         self.key_run().seek(key_enc, scratch)
     }
@@ -265,8 +247,6 @@ impl InternalPage {
         self.set_key_count(self.key_count() + 1);
 
         // 7) let format adjust metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
 
         Ok(())
     }
@@ -312,8 +292,6 @@ impl InternalPage {
         self.set_key_count(self.key_count() + 1);
 
         // 6) let format adjust metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
 
         Ok(())
     }
@@ -424,10 +402,6 @@ impl InternalPage {
         let old_len = self.key_block_len() as usize;
         let new_len = (old_len as isize + delta_k) as usize;
 
-        // write replacement (often empty)
-        //let hole_start = ks + range.start;
-        //self.buf[hole_start .. hole_start + repl.len()].copy_from_slice(&repl);
-
         // remove child at idx+1
         self.children_shift_left_from(idx + 1, self.key_count() as usize + 1);
 
@@ -441,11 +415,6 @@ impl InternalPage {
 
         // dec key_count
         self.set_key_count(self.key_count() - 1);
-
-        // adjust format metadata
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
-
         Ok(())
     }
 
@@ -508,10 +477,6 @@ impl InternalPage {
         let old_len = self.key_block_len() as usize;
         let new_len = (old_len as isize + delta_k) as usize;
 
-        // write replacement (often empty)
-        //let hole_start = ks + range.start;
-        //self.buf[hole_start .. hole_start + repl.len()].copy_from_slice(&repl);
-
         let tail_src_start = ks + range.end;
         let tail_src_end = ks + old_len + self.children_len(); // include children to move them
         // too
@@ -531,6 +496,7 @@ impl InternalPage {
     }
 
     /// Insert a new separator key (encoded bytes) and child pointer, finding the correct slot.
+    #[cfg(test)]
     pub fn insert_encoded(&mut self, key: &[u8], child: u64) -> Result<(), PageError> {
         let idx = match self.find_slot(key, &mut ScratchBuf::new()) {
             Ok(i) => i,  // key exists; insert after it
@@ -566,12 +532,6 @@ impl InternalPage {
     #[inline]
     pub fn write_leftmost_child(&mut self, child: u64) -> Result<(), PageError> {
         self.write_child_at(0, child)
-    }
-
-    /// Read the leftmost child pointer (at index 0).
-    #[inline]
-    pub fn read_leftmost_child(&mut self) -> Result<u64, PageError> {
-        self.read_child_at(0)
     }
 
     /// Replace the child pointer at idx with the provided child pointer
@@ -649,8 +609,10 @@ impl InternalPage {
 
     // ---- splitting ----
 
-    /// Split this leaf into `right`, returning the encoded separator (first key of `right`).
-    /// Does *not* decode all keys; the format handles right-block fixups internally.
+    /// Moves keys `split_idx..` and the children to their right into the empty
+    /// page `right`, keeping keys `..split_idx` and their children here.
+    /// Returns the first key moved (`right`'s first key); the caller decides
+    /// whether it is promoted or stays.
     pub fn split_off_into(
         &mut self,
         split_idx: usize,
@@ -668,20 +630,20 @@ impl InternalPage {
         self.key_fmt()
             .split_into(kb, split_idx, &mut left_kb, &mut right_kb);
 
-        // 2) BEFORE we change key_count, snapshot the children for the right side
+        // 2) Before key_count changes, copy the children that move right.
         let mut moved_cldrn = Vec::with_capacity(key_count + 1 - split_idx);
         for i in split_idx..key_count + 1 {
             moved_cldrn.push(self.read_child_at(i)?);
         }
 
-        // 3) Shrink left page's key-block in place (move child-dir by Δk and overwrite)
+        // 3) Shrink this page's key block in place, moving the child array with it.
         let old_len = kb.len();
         let delta_k = left_kb.len() as isize - old_len as isize; // negative
         self.move_child_dir(delta_k)?;
         let ks = self.keys_start();
         self.buf[ks..ks + left_kb.len()].copy_from_slice(&left_kb);
         self.set_key_block_len(left_kb.len() as u16);
-        // Reduce key_count to the left count; we don't need to physically shift slots—just drop count.
+        // The children after the kept ones are dropped by lowering the count.
         self.set_key_count(split_idx as u16);
 
         // 4) Init the right page with the right key-block
@@ -692,13 +654,12 @@ impl InternalPage {
             right.set_key_count((key_count - split_idx) as u16);
         }
 
-        // 5) Copy values referenced by moved slots into the right page's value arena,
-        //    and write its slot dir in-order. Left page keeps old bytes as garbage.
+        // 5) Write the moved children into `right`.
         for (i, child_ptr) in moved_cldrn.iter().enumerate() {
             right.write_child_at(i, *child_ptr)?;
         }
 
-        // 8) Separator = first key of right page (encoded key bytes)
+        // 6) Return the first key of `right`.
         let mut scratch = ScratchBuf::new();
         let sep = self
             .key_fmt()
@@ -790,8 +751,6 @@ mod tests {
         assert_eq!(checksum(&page), [0; 4]);
     }
 
-    /// Filling a page with long keys ends in `PageFull`, never a panic, and
-    /// every key and child written before that stays readable.
     /// Replacing a key with a shorter one must not touch the keys after it
     /// or the child pointers (they used to be overwritten when the children
     /// moved before the keys).
@@ -979,6 +938,8 @@ mod tests {
         }
     }
 
+    /// Filling a page with long keys ends in `PageFull`, never a panic, and
+    /// every key and child written before that stays readable.
     #[test]
     fn filling_with_long_keys_returns_page_full() {
         for len in [8usize, 100, 200, 333, 600] {

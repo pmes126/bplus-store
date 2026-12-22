@@ -268,7 +268,6 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             tree_meta.meta_b,
             active_slot,
             tree_meta.keyfmt_id,
-            tree_meta.key_encoding,
             Arc::clone(&self.epoch_mgr),
         );
         let entry = OpenTree {
@@ -740,10 +739,7 @@ where
 
     let storage = Arc::new(S::open(&data_path)?);
     let epoch_mgr = Arc::new(EpochManager::new());
-    let node_storage = Arc::new(PagedNodeStorage::from_parts(
-        Arc::clone(&storage),
-        Arc::clone(&epoch_mgr),
-    ));
+    let node_storage = Arc::new(PagedNodeStorage::from_parts(Arc::clone(&storage)));
 
     let format_version = if is_fresh {
         write_superblock(storage.as_ref())?;

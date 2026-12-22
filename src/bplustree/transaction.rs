@@ -4,7 +4,7 @@ use crate::bplustree::packed_meta::PackedMeta;
 use crate::bplustree::tree::{
     BaseVersion, CommitError, SharedBPlusTree, StagedMetadata, TransactionTracker, TreeError,
 };
-use crate::storage::{HasEpoch, NodeStorage, PageStorage};
+use crate::storage::{NodeStorage, PageStorage};
 
 /// A single buffered write operation.
 enum WriteOp<K, V> {
@@ -49,7 +49,7 @@ impl WriteTransaction {
     /// the tree's committed state at commit time.
     pub fn new<S, P>(_tree: SharedBPlusTree<S, P>) -> Self
     where
-        S: NodeStorage + HasEpoch + Send + Sync + 'static,
+        S: NodeStorage + Send + Sync + 'static,
         P: PageStorage + Send + Sync + 'static,
     {
         Self {
@@ -74,7 +74,7 @@ impl WriteTransaction {
     /// Replays buffered operations and attempts to commit via CAS, retrying on conflicts.
     pub fn commit<S, P>(&mut self, tree: &SharedBPlusTree<S, P>) -> Result<TxnStatus, TreeError>
     where
-        S: NodeStorage + HasEpoch + Send + Sync + 'static,
+        S: NodeStorage + Send + Sync + 'static,
         P: PageStorage + Send + Sync + 'static,
     {
         let mut staged_nodes: Vec<u64> = Vec::new();

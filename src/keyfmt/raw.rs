@@ -102,54 +102,6 @@ impl KeyBlockFormat for RawFormat {
         Err(lo)
     }
 
-    /// Seek for `needle` in the `block`, returning `Ok(idx)` if found, or `Err(insert_idx)` if not
-    /// found with the insertion index. Uses the provided comparator.
-    fn seek_with_cmp(
-        &self,
-        block: &[u8],
-        needle: &[u8],
-        _scratch: &mut ScratchBuf,
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        let offsets = build_offset_table(block);
-        let mut lo = 0usize;
-        let mut hi = offsets.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let k = key_at_offset(block, offsets[mid] as usize);
-            match cmp(k, needle) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => return Ok(mid),
-            }
-        }
-        Err(lo)
-    }
-
-    #[inline]
-    fn get_insert_delta(
-        &self,
-        blk: &[u8],
-        idx: usize,
-        new_key: &[u8],
-        _sc: &mut ScratchBuf,
-    ) -> isize {
-        let new_len = LEN_SIZE + new_key.len();
-        let old_len = if idx < self.count(blk) {
-            let r = self.entry_range(blk, idx);
-            r.end - r.start
-        } else {
-            0
-        };
-        new_len as isize - old_len as isize
-    }
-
-    #[inline]
-    fn get_delete_delta(&self, blk: &[u8], idx: usize, _sc: &mut ScratchBuf) -> isize {
-        let r = self.entry_range(blk, idx);
-        -(r.end as isize - r.start as isize)
-    }
-
     fn insert_plan(
         &self,
         block: &[u8],
@@ -192,22 +144,10 @@ impl KeyBlockFormat for RawFormat {
         (r, bytes)
     }
 
-    fn adjust_after_splice(
-        &self,
-        _block_final: &mut [u8],
-        _splice_at: usize,
-        _delta: isize,
-        _idx: usize,
-    ) {
-        // Raw has no metadata to adjust.
-    }
-
     #[inline]
     fn decode_at<'s>(&self, blk: &'s [u8], i: usize, _scratch: &mut ScratchBuf) -> &'s [u8] {
-        //fn decode_at(&self, blk: &[u8], i: usize, _scratch: &mut ScratchBuf) -> &[u8] {
         let r = self.entry_range(blk, i);
-        // SAFETY: caller holds block; we return a subslice into it
-        unsafe { &*(&blk[r.start + LEN_SIZE..r.end] as *const [u8]) }
+        &blk[r.start + LEN_SIZE..r.end]
     }
 
     #[inline]

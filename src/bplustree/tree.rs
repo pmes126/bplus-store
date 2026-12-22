@@ -13,8 +13,8 @@ use crate::keyfmt::KeyFormat;
 use crate::page::PageError;
 use crate::storage::epoch::EpochManager;
 use crate::storage::metadata_manager::{MetadataError, MetadataManager};
-use crate::storage::{HasEpoch, NodeStorage, PageStorage, StorageError};
-use crate::tree_spec::{KeyEncodingId, TreeId};
+use crate::storage::{NodeStorage, PageStorage, StorageError};
+use crate::tree_spec::TreeId;
 
 use std::result::Result;
 use thiserror::Error;
@@ -166,15 +166,6 @@ pub trait TxnTracker {
     fn mark_dirty(&mut self, node_id: NodeId);
 }
 
-/// A point-in-time snapshot of committed tree metadata.
-#[derive(Debug, Clone)]
-pub struct MetadataSnapshot {
-    /// Root node page ID at snapshot time.
-    pub root_id: NodeId,
-    /// Tree height at snapshot time.
-    pub height: u64,
-}
-
 /// Staged (not yet committed) metadata produced by a write transaction.
 #[derive(Debug, Clone)]
 pub struct StagedMetadata {
@@ -218,10 +209,6 @@ where
     storage: Arc<S>,
     page_storage: Arc<P>,
     epoch_mgr: Arc<EpochManager>,
-    #[allow(dead_code)]
-    key_encoding: KeyEncodingId,
-    #[allow(dead_code)]
-    encoding_version: u16,
     key_format: KeyFormat,
     meta_a: u64,
     meta_b: u64,
@@ -327,7 +314,7 @@ where
 
 impl<S, P> Clone for SharedBPlusTree<S, P>
 where
-    S: NodeStorage + HasEpoch + Send + Sync + 'static,
+    S: NodeStorage + Send + Sync + 'static,
     P: PageStorage + Send + Sync + 'static,
 {
     fn clone(&self) -> Self {
@@ -339,7 +326,7 @@ where
 
 impl<S, P> SharedBPlusTree<S, P>
 where
-    S: NodeStorage + HasEpoch + Send + Sync + 'static,
+    S: NodeStorage + Send + Sync + 'static,
     P: PageStorage + Send + Sync + 'static,
 {
     /// Creates a new shared handle by wrapping `tree` in an [`Arc`].
@@ -400,11 +387,13 @@ where
     }
 
     /// Returns the current committed root node ID.
+    #[cfg(test)]
     pub fn get_root_id(&self) -> NodeId {
         self.inner.get_root_id()
     }
 
     /// Returns the current committed tree height.
+    #[cfg(any(test, feature = "testing"))]
     pub fn get_height(&self) -> u64 {
         self.inner.get_height()
     }
@@ -418,11 +407,6 @@ where
     /// Returns `true` if the current committed version has no entries.
     pub fn is_empty(&self) -> Result<bool, TreeError> {
         self.inner.is_empty()
-    }
-
-    /// Returns a snapshot of the current committed metadata.
-    pub fn get_snapshot(&self) -> MetadataSnapshot {
-        self.inner.get_snapshot()
     }
 
     /// Attempts to commit the staged metadata via a compare-and-exchange.
@@ -440,17 +424,9 @@ where
     }
 
     /// See [`BPlusTree::set_after_publish_hook`]; for testing only.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn set_after_publish_hook(&self, hook: Option<AfterPublishHook>) {
         self.inner.set_after_publish_hook(hook);
-    }
-
-    #[allow(clippy::should_implement_trait)]
-    /// Returns a new shared handle pointing to the same tree.
-    pub fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
     }
 
     // --- Test-only convenience methods (not used by the library itself) ---
@@ -582,7 +558,6 @@ where
         meta_b: u64,
         active_slot: u64,
         key_format: KeyFormat,
-        key_encoding: KeyEncodingId,
         epoch_mgr: Arc<EpochManager>,
     ) -> BPlusTree<S, P> {
         let id = meta.id;
@@ -593,9 +568,7 @@ where
             storage,
             page_storage,
             epoch_mgr,
-            key_encoding,
             key_format,
-            encoding_version: 1,
             meta_a,
             meta_b,
             max_keys: order as usize - 1,
@@ -613,7 +586,6 @@ where
     }
 
     /// Reads a node view from storage by its ID.
-    #[allow(dead_code)]
     fn read_node_view(&self, id: NodeId) -> Result<Option<NodeView>, TreeError> {
         Ok(self.storage.read_node_view(id)?)
     }
@@ -670,18 +642,6 @@ where
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(
-        &self,
-        key: K,
-        value: V,
-        track: &mut impl TxnTracker,
-    ) -> Result<NodeId, TreeError> {
-        let _guard = self.epoch_mgr.pin();
-        let root_id = self.get_root_id();
-        self.put_inner(key, value, root_id, track)
     }
 
     /// Inserts a key-value pair starting from `root_id`.
@@ -1087,21 +1047,6 @@ where
         }
     }
 
-    #[cfg(test)]
-    pub fn delete<K: AsRef<[u8]>>(
-        &mut self,
-        key: K,
-        root_id: NodeId,
-        track: &mut impl TxnTracker,
-    ) -> Result<NodeId, TreeError> {
-        let _guard = self.epoch_mgr.pin();
-        let res = self.delete_inner(key, root_id, track)?;
-        match res {
-            DeleteResult::NotFound => Err(TreeError::NodeNotFound("key not found".to_string())),
-            DeleteResult::Deleted(new_root_id) => Ok(new_root_id),
-        }
-    }
-
     /// Deletes a key starting from `root_id` and handles any resulting leaf underflow.
     pub fn delete_inner<K: AsRef<[u8]>>(
         &self,
@@ -1161,10 +1106,6 @@ where
                 let NodeView::Internal { .. } = &mut parent_node else {
                     return Err(TreeError::Invariant("expected internal node as parent"));
                 };
-                // If the root has only one child left, collapse it.
-                if path.is_empty() && parent_node.children_len()? == 1 {
-                    parent_node.child_ptr_at(0)?;
-                }
                 // Try borrowing from a sibling first; on success the parent key count is unchanged.
                 if idx > 0 && self.try_borrow_from_left(&mut node, &mut parent_node, idx, track)? {
                     return self.write_and_propagate(path, &parent_node, track);
@@ -1453,7 +1394,7 @@ where
                 {
                     return Ok(None);
                 }
-                let merged_node = self.merge_nodes_view(&mut left_sibling, node)?;
+                let merged_node = self.merge_leaves(&mut left_sibling, node)?;
                 let merged_node_id = self.write_node_view(merged_node, track)?;
 
                 track.reclaim(parent_node.child_ptr_at(idx)?);
@@ -1534,7 +1475,7 @@ where
                 {
                     return Ok(None);
                 }
-                let merged_node = self.merge_nodes_view(node, &right_sibling)?;
+                let merged_node = self.merge_leaves(node, &right_sibling)?;
                 let merged_node_id = self.write_node_view(merged_node, track)?;
                 track.reclaim(parent_node.child_ptr_at(right_idx)?);
                 track.reclaim(parent_node.child_ptr_at(idx)?);
@@ -1563,66 +1504,22 @@ where
         }
     }
 
-    /// Merges `right_node` into `left_node` and returns the combined node.
-    pub fn merge_nodes_view<'a>(
-        &'a self,
+    /// Appends the leaf `right_node`'s entries to the leaf `left_node` and
+    /// returns it. Internal nodes merge through [`Self::merge_internal`], which
+    /// also pulls down the parent's separator.
+    fn merge_leaves<'a>(
+        &self,
         left_node: &'a mut NodeView,
         right_node: &NodeView,
     ) -> Result<&'a NodeView, TreeError> {
-        match (&mut *left_node, right_node) {
-            (NodeView::Leaf { .. }, NodeView::Leaf { .. }) => {
-                if left_node.keys_len() + right_node.keys_len() > self.max_keys {
-                    return Err(TreeError::Invariant("merge would exceed max keys"));
-                }
-                // TODO: merge into the emptier node.
-                left_node.merge_into(right_node)?;
-                Ok(left_node)
-            }
-            (NodeView::Internal { .. }, NodeView::Internal { .. }) => {
-                if left_node.keys_len() + right_node.keys_len() > self.max_keys {
-                    return Err(TreeError::Invariant("merge would exceed max keys"));
-                }
-                // TODO: merge into the emptier node.
-                left_node.merge_into(right_node)?;
-                Ok(left_node)
-            }
-            _ => Err(TreeError::Invariant("mismatched node types for merge")),
+        if left_node.is_internal() || right_node.is_internal() {
+            return Err(TreeError::Invariant("merge_leaves on a non-leaf node"));
         }
-    }
-
-    /// Commits new metadata in a single-threaded context; intended for testing only.
-    ///
-    /// This method mutates through a shared pointer without CAS and is
-    /// unsound under concurrent access.  Gated behind `#[cfg(test)]` to
-    /// prevent accidental use in production code.
-    #[cfg(test)]
-    pub fn commit(&self, new_root_id: NodeId, _height: u64, _size: u64) -> Result<(), TreeError> {
-        let current = self.snapshot();
-        let new_txn_id = current.txn_id() + 1;
-        self.write_metadata_if_newest(&Metadata {
-            root_node_id: new_root_id,
-            id: self.id,
-            txn_id: new_txn_id,
-            height: self.get_height(),
-            order: self.get_order(),
-            size: 0,
-            checksum: 0,
-        })?;
-
-        self.storage.flush()?;
-
-        // Publish the new root word (single-threaded test path; height unchanged).
-        let new_word = PackedMeta::new(new_root_id, current.height(), new_txn_id);
-        self.committed.store(new_word.to_raw(), Ordering::Release);
-
-        let _new_epoch = self.epoch_mgr.advance();
-
-        let safe_epoch = self.epoch_mgr.oldest_active();
-        self.epoch_mgr
-            .reclaim(safe_epoch)
-            .into_iter()
-            .try_for_each(|pid| self.storage.free_node(pid))?;
-        Ok(())
+        if left_node.keys_len() + right_node.keys_len() > self.max_keys {
+            return Err(TreeError::Invariant("merge would exceed max keys"));
+        }
+        left_node.merge_into(right_node)?;
+        Ok(left_node)
     }
 
     /// Attempts to commit staged metadata via a lock-free compare-and-exchange.
@@ -1722,6 +1619,7 @@ where
     /// fields (`id`, `order`). `size` is reserved and always 0 (the count is
     /// not stored; see [`Self::count_entries`]). `checksum` is recomputed when
     /// written to disk.
+    #[cfg(test)]
     fn reconstruct(&self, p: PackedMeta) -> Metadata {
         Metadata {
             root_node_id: p.root_node_id(),
@@ -1735,17 +1633,9 @@ where
     }
 
     /// Returns a copy of the current committed metadata.
+    #[cfg(test)]
     pub fn metadata(&self) -> Metadata {
         self.reconstruct(self.snapshot())
-    }
-
-    /// Returns a snapshot of the current committed tree state.
-    pub fn get_snapshot(&self) -> MetadataSnapshot {
-        let p = self.snapshot();
-        MetadataSnapshot {
-            root_id: p.root_node_id(),
-            height: p.height(),
-        }
     }
 
     /// Returns the current committed root node ID.
@@ -1805,11 +1695,6 @@ where
         Ok(total)
     }
 
-    /// Returns the B+ tree order (maximum number of children per internal node).
-    pub fn get_order(&self) -> u64 {
-        self.order
-    }
-
     /// Writes `metadata` to the tree's next slot, unless a newer commit has
     /// already written its own, which covers this one (it was built on it).
     ///
@@ -1837,13 +1722,14 @@ where
 
     /// Installs a hook called with each new `txn_id` right after its CAS,
     /// before the commit is made durable; for testing only.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn set_after_publish_hook(&self, hook: Option<AfterPublishHook>) {
         *self.after_publish_hook.lock().unwrap() = hook;
     }
 
     #[cfg(any(test, feature = "testing"))]
     /// Force-publishes the given metadata without a CAS; for testing only.
+    #[cfg(test)]
     pub fn test_force_publish(&self, metadata: &Metadata) {
         let word =
             PackedMeta::new(metadata.root_node_id, metadata.height, metadata.txn_id).to_raw();
@@ -1852,6 +1738,7 @@ where
 
     #[cfg(any(test, feature = "testing"))]
     /// Returns the epoch manager; for testing only.
+    #[cfg(test)]
     pub fn get_epoch_mgr(&self) -> &EpochManager {
         &self.epoch_mgr
     }

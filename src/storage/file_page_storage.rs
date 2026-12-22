@@ -181,10 +181,6 @@ impl PageStorage for FilePageStorage {
         })
     }
 
-    fn close(&self) -> Result<(), std::io::Error> {
-        self.flush()
-    }
-
     fn read_page(&self, page_id: u64, target: &mut [u8; PAGE_SIZE]) -> Result<(), std::io::Error> {
         let offset = page_id * PAGE_SIZE as u64;
         self.file.read_exact_at(target, offset)?;

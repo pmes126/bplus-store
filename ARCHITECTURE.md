@@ -513,7 +513,6 @@ A long-lived reader delays reclamation of everything retired after it pinned.
 ```
 PageStorage    raw page I/O: read, write, allocate, free       FilePageStorage
 NodeStorage    NodeView encode/decode over a PageStorage       PagedNodeStorage
-HasEpoch       access to the shared EpochManager
 ```
 
 The tree is generic over both traits; tests use an in-memory `PageStorage`.

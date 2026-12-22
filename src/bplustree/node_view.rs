@@ -1,4 +1,3 @@
-use crate::codec::KeyCodec;
 use crate::keyfmt::{KeyFormat, ScratchBuf};
 use crate::page::{InternalPage, LeafPage, PageError};
 
@@ -48,6 +47,7 @@ impl NodeView {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn new_leaf(format_id: KeyFormat) -> Self {
         NodeView::Leaf {
@@ -79,39 +79,7 @@ impl NodeView {
         matches!(self, NodeView::Internal { .. })
     }
 
-    #[inline]
-    pub fn is_leaf(&self) -> bool {
-        matches!(self, NodeView::Leaf { .. })
-    }
-
     // --- Safe downcasting ---
-    pub fn as_leaf(&self) -> Option<&LeafPage> {
-        match self {
-            NodeView::Leaf { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_leaf_mut(&mut self) -> Option<&mut LeafPage> {
-        match self {
-            NodeView::Leaf { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_internal(&self) -> Option<&InternalPage> {
-        match self {
-            NodeView::Internal { page, .. } => Some(page),
-            _ => None,
-        }
-    }
-
-    pub fn as_internal_mut(&mut self) -> Option<&mut InternalPage> {
-        match self {
-            NodeView::Internal { page, .. } => Some(page),
-            _ => None,
-        }
-    }
 
     // --- Operations ---
     // Get the number of keys in the node
@@ -189,25 +157,8 @@ impl NodeView {
         }
     }
 
-    /// Find the insertion index for a given key. Taking a comparator as a parameter
-    pub fn lower_bound_cmp(
-        &self,
-        probe: &[u8],
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        match self {
-            NodeView::Internal { page, .. } => {
-                let mut scratch = ScratchBuf::new();
-                page.lower_bound_cmp(probe, &mut scratch, cmp)
-            }
-            NodeView::Leaf { page, .. } => {
-                let mut scratch = ScratchBuf::new();
-                page.lower_bound_cmp(probe, &mut scratch, cmp)
-            }
-        }
-    }
-
     /// Inserts a key-value pair (leaf) or key-child pointer (internal) into the node.
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         key: &[u8],
@@ -406,14 +357,6 @@ impl NodeView {
         }
     }
 
-    /// Inserts a key at `idx` without touching child pointers or values.
-    pub fn insert_key_at(&mut self, idx: usize, key: &[u8]) -> Result<(), NodeViewError> {
-        match self {
-            NodeView::Internal { page, .. } => Ok(page.insert_key_at(idx, key)?),
-            NodeView::Leaf { page, .. } => Ok(page.insert_key_at(idx, key)?),
-        }
-    }
-
     /// Removes the child pointer at `idx` from an internal node.
     pub fn delete_child_at(&mut self, idx: usize) -> Result<(), NodeViewError> {
         match self {
@@ -459,36 +402,6 @@ impl NodeView {
                 Ok(())
             }
             _ => Err(NodeViewError::WrongKind),
-        }
-    }
-
-    /// Prints the contents of the node for debugging.
-    pub fn view_content<KC, K>(&self) -> Result<(), NodeViewError>
-    where
-        K: std::fmt::Debug,
-        KC: KeyCodec<K>,
-    {
-        match self {
-            NodeView::Internal { page, .. } => {
-                let key_count = page.key_count();
-                let mut scratch = ScratchBuf::new();
-                for i in 0..key_count as usize {
-                    let key = page.get_key_at(i, &mut scratch)?;
-                    let key = KC::decode_key(key);
-                    let child_ptr = page.read_child_at(i + 1)?;
-                    println!("Key {}: {:?}, Child Ptr: {}", i, key, child_ptr);
-                }
-                Ok(())
-            }
-            NodeView::Leaf { page, .. } => {
-                let key_count = page.key_count();
-                let mut scratch = ScratchBuf::new();
-                for i in 0..key_count as usize {
-                    let (k, v) = page.get_kv_at(i, &mut scratch)?;
-                    println!("Key {}: {:?}, Value: {:?}", i, k, v);
-                }
-                Ok(())
-            }
         }
     }
 }

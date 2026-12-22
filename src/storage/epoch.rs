@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Epoch-based reclamation of copy-on-write pages.
 //!
 //! A reader pins an epoch before it reads a tree's root and keeps it pinned
@@ -28,8 +26,10 @@
 use crate::bplustree::NodeId;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// A monotonically increasing epoch counter value.
 pub type Epoch = u64;
@@ -100,6 +100,7 @@ impl EpochManager {
     }
 
     /// Creates a new [`EpochManager`] wrapped in an [`Arc`].
+    #[cfg(test)]
     pub fn new_shared() -> Arc<Self> {
         Arc::new(Self::new())
     }
@@ -115,6 +116,7 @@ impl EpochManager {
     }
 
     /// Registers a page ID for deferred reclamation at the given epoch.
+    #[cfg(test)]
     pub fn add_reclaim_candidate(&self, epoch: u64, page_id: u64) {
         self.add_reclaim_candidates(epoch, [page_id]);
     }
@@ -154,6 +156,7 @@ impl EpochManager {
         ReaderGuard {
             epoch_mgr: self,
             slot,
+            #[cfg(test)]
             epoch,
         }
     }
@@ -261,12 +264,6 @@ impl EpochManager {
     }
 
     #[cfg(test)]
-    /// Returns the current global epoch value; for testing only.
-    pub fn get_global_epoch(&self) -> Epoch {
-        self.global_epoch.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
     /// Sets the deferred reclamation list for `epoch`; for testing only.
     pub fn set_reclaim_list(&self, epoch: u64, pages: Vec<NodeId>) {
         let mut deferred = self.deferred_pages.lock().unwrap();
@@ -290,11 +287,13 @@ fn new_chunk() -> Box<Chunk> {
 pub struct ReaderGuard<'a> {
     epoch_mgr: &'a EpochManager,
     slot: usize,
+    #[cfg(test)]
     epoch: Epoch,
 }
 
 impl ReaderGuard<'_> {
     /// Returns the epoch this guard is pinned to.
+    #[cfg(test)]
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }

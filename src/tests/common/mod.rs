@@ -69,7 +69,6 @@ where
         TEST_META_B,
         TEST_META_A, // in-memory trees: no record yet, A counts as active
         KeyFormat::Raw(RawFormat),
-        KeyEncodingId::RawBytes,
         epoch_mgr,
     );
     TestHarness {
@@ -100,7 +99,6 @@ where
         TEST_META_B,
         TEST_META_A, // in-memory trees: no record yet, A counts as active
         KeyFormat::Raw(RawFormat),
-        KeyEncodingId::RawBytes,
         epoch_mgr,
     );
     TestHarness {
@@ -133,13 +131,9 @@ pub fn make_tree(
     order: u64,
 ) -> anyhow::Result<SharedBPlusTree<PagedNodeStorage<FilePageStorage>, FilePageStorage>> {
     let data_path = dir.path().join("data.db");
-    let manifest_path = dir.path().join("data.manifest");
     let meta_path = dir.path().join("meta.db");
 
-    let node_storage = Arc::new(PagedNodeStorage::<FilePageStorage>::new(
-        &data_path,
-        &manifest_path,
-    )?);
+    let node_storage = Arc::new(PagedNodeStorage::<FilePageStorage>::new(&data_path)?);
     let page_storage = Arc::new(FilePageStorage::open(&meta_path)?);
 
     // Write an initial blank root leaf node.
@@ -165,7 +159,7 @@ pub fn make_tree(
     MetadataManager::commit_metadata_with_object(&*page_storage, TEST_META_A, &init_meta)?;
     MetadataManager::commit_metadata_with_object(&*page_storage, TEST_META_B, &init_meta)?;
 
-    let epoch_mgr = node_storage.epoch_mgr().clone();
+    let epoch_mgr = Arc::new(EpochManager::new());
     let tree = BPlusTree::open(
         node_storage,
         page_storage,
@@ -174,7 +168,6 @@ pub fn make_tree(
         TEST_META_B,
         TEST_META_A, // both slots hold the same record: A counts as active
         key_format,
-        KeyEncodingId::RawBytes,
         epoch_mgr,
     );
     Ok(SharedBPlusTree::new(tree))
@@ -188,20 +181,16 @@ pub fn load_tree(
     dir: &TempDir,
 ) -> anyhow::Result<SharedBPlusTree<PagedNodeStorage<FilePageStorage>, FilePageStorage>> {
     let data_path = dir.path().join("data.db");
-    let manifest_path = dir.path().join("data.manifest");
     let meta_path = dir.path().join("meta.db");
 
-    let node_storage = Arc::new(PagedNodeStorage::<FilePageStorage>::new(
-        &data_path,
-        &manifest_path,
-    )?);
+    let node_storage = Arc::new(PagedNodeStorage::<FilePageStorage>::new(&data_path)?);
     let page_storage = Arc::new(FilePageStorage::open(&meta_path)?);
 
     // Recover committed state from the double-buffered metadata slots.
     let (meta, active_slot) =
         MetadataManager::read_active_meta_and_slot(&*page_storage, TEST_META_A, TEST_META_B)?;
 
-    let epoch_mgr = node_storage.epoch_mgr().clone();
+    let epoch_mgr = Arc::new(EpochManager::new());
     let tree = BPlusTree::open(
         node_storage,
         page_storage,
@@ -210,7 +199,6 @@ pub fn load_tree(
         TEST_META_B,
         active_slot,
         KeyFormat::Raw(RawFormat),
-        KeyEncodingId::RawBytes,
         epoch_mgr,
     );
     Ok(SharedBPlusTree::new(tree))

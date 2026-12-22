@@ -12,6 +12,8 @@ pub const INTERNAL_NODE_TAG: u8 = 0;
 ///
 /// Reserved: written as 0 and not read. Pinned by compile-time assertions in
 /// `leaf` and `internal`.
+// Only those assertions read it, and `const _` items do not count as uses.
+#[allow(dead_code)]
 pub(crate) const PAGE_CHECKSUM_OFFSET: usize = 8;
 
 use thiserror::Error;

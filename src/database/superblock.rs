@@ -13,8 +13,6 @@ pub const SUPERBLOCK_MAGIC: u32 = u32::from_le_bytes(*b"SUPR");
 pub const SUPERBLOCK_VERSION: u32 = 2;
 const SUPERBLOCK_SIZE: usize = std::mem::size_of::<Superblock>();
 
-/// `compat_flags` bits this build understands. None are defined yet.
-pub const KNOWN_COMPAT_FLAGS: u64 = 0;
 /// `incompat_flags` bits this build understands. None are defined yet.
 pub const KNOWN_INCOMPAT_FLAGS: u64 = 0;
 

@@ -105,6 +105,7 @@ impl LeafPage {
 
     // --- header accessors ---
 
+    #[cfg(test)]
     #[inline]
     pub fn kind(&self) -> u8 {
         self.header.kind
@@ -186,6 +187,7 @@ impl LeafPage {
     }
 
     // Lightweight view for calling the format
+    #[cfg(test)]
     fn key_run<'s>(&'s self) -> PageKeyRun<'s> {
         PageKeyRun {
             body: self.key_block(),
@@ -199,18 +201,8 @@ impl LeafPage {
         self.key_fmt().seek(self.key_block(), key_enc, scratch)
     }
 
-    /// Lower bound on encoded key bytes; returns insertion index.
-    pub fn lower_bound_cmp(
-        &self,
-        key_enc: &[u8],
-        scratch: &mut ScratchBuf,
-        cmp: fn(&[u8], &[u8]) -> core::cmp::Ordering,
-    ) -> Result<usize, usize> {
-        self.key_fmt()
-            .seek_with_cmp(self.key_block(), key_enc, scratch, cmp)
-    }
-
     /// Find slot for encoded key bytes; returns Result(idx existing, idx insertion).
+    #[cfg(test)]
     pub fn find_slot(&self, key_enc: &[u8], scratch: &mut ScratchBuf) -> Result<usize, usize> {
         self.key_run().seek(key_enc, scratch)
     }
@@ -295,10 +287,6 @@ impl LeafPage {
 
         self.buf[hole_start..hole_start + insert_bytes.len()].copy_from_slice(&insert_bytes);
 
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
-
         // Append value + insert slot
         let (val_off, val_len) = self.alloc_value_tail(val_bytes)?;
         self.slot_dir_insert(idx, LeafSlot { val_off, val_len })?;
@@ -307,6 +295,7 @@ impl LeafPage {
     }
 
     /// insert or overwrite by encoded key bytes and  value bytes
+    #[cfg(test)]
     pub fn insert_encoded(&mut self, key_enc: &[u8], val_bytes: &[u8]) -> Result<(), PageError> {
         // 1) find position
         let mut scratch = ScratchBuf::new();
@@ -361,56 +350,6 @@ impl LeafPage {
         Ok(())
     }
 
-    pub fn insert_key_at(&mut self, idx: usize, key_enc: &[u8]) -> Result<(), PageError> {
-        if idx > self.key_count() as usize {
-            return Err(PageError::IndexOutOfBounds {});
-        }
-        let mut scratch = ScratchBuf::new();
-
-        // scratch
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, insert_bytes) = self.key_fmt().insert_plan(kb, idx, key_enc, &mut scratch);
-        let delta_k = insert_bytes.len() as isize;
-
-        // CAPACITY
-        let keys_end_old = self.keys_end();
-        let keys_end_new = (keys_end_old as isize + delta_k) as usize;
-        let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        self.make_room(slots_end_new, 0)?;
-
-        // Move slot dir by Δk to stay flush
-        self.move_slot_dir(delta_k)?;
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        self.set_key_block_len(new_len as u16);
-
-        // shift tail
-        let tail_src_start = ks + range.start;
-        let tail_src_end = ks + old_len;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-
-        // write replacement bytes
-        let hole_start = ks + range.start;
-
-        self.buf[hole_start..hole_start + insert_bytes.len()].copy_from_slice(&insert_bytes);
-
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
-
-        self.set_key_count(self.key_count() + 1);
-        Ok(())
-    }
-
     /// delete key and return its encoded bytes at index `idx`
     pub fn delete_key_at(&mut self, idx: usize, _scratch: &mut [u8]) -> Result<Vec<u8>, PageError> {
         if idx >= self.key_count() as usize {
@@ -440,14 +379,9 @@ impl LeafPage {
 
         // Shift tail part
         let tail_src_start = ks + range.end;
-        //let tail_src_end = self.keys_end();
         let tail_src_end = self.slots_end(); // shift everthing in the key block + slot dir
         let tail_dst = ks + range.start;
         self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
-
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
 
         // Adjust key block length
         self.set_key_count(self.key_count().saturating_sub(1));
@@ -576,32 +510,7 @@ impl LeafPage {
         Ok((k, v))
     }
 
-    pub fn find_value(
-        &self,
-        key_enc: &[u8],
-        scratch: &mut ScratchBuf,
-    ) -> Result<Option<&[u8]>, PageError> {
-        if let Ok(idx) = self.find_slot(key_enc, scratch) {
-            let v = self.read_value_at(idx)?;
-            Ok(Some(v))
-        } else {
-            Ok(None)
-        }
-    }
-
     // -------- delete (by index) --------
-
-    /// delete key and value by encoded key bytes
-    pub fn delete(&mut self, key_enc: &[u8]) -> Result<(), PageError> {
-        // 1) find position
-        let mut scratch = ScratchBuf::new();
-
-        let idx = match self.find_slot(key_enc, &mut scratch) {
-            Ok(idx) => idx,
-            Err(_idx) => _idx, // not found, use insertion point
-        };
-        self.delete_at(idx)
-    }
 
     /// Delete key and value at index `idx`.
     pub fn delete_at(&mut self, idx: usize) -> Result<(), PageError> {
@@ -633,10 +542,6 @@ impl LeafPage {
         let tail_src_end = self.slots_end(); // shift everthing in the key block + slot dir
         let tail_dst = ks + range.start;
         self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
-
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice(kb_final, range.start, delta_k, idx);
 
         // Adjust key block length
         self.set_key_count(self.key_count().saturating_sub(1));
@@ -750,8 +655,6 @@ impl LeafPage {
 
         if idx == kc - 1 {
             // last slot, nothing to shift, just zero it (optional)
-            //let last = base + (kc - 1) * SLOT_SIZE;
-            //for b in &mut self.buf[last..last + SLOT_SIZE] { *b = 0; }
             return Ok(());
         }
 
@@ -761,8 +664,6 @@ impl LeafPage {
         // shift left by one
         self.buf.copy_within(from..to, dest);
         // zero last slot (optional)
-        //let last = base + (kc - 1) * SLOT_SIZE;
-        //for b in &mut self.buf[last..last + SLOT_SIZE] { *b = 0; }
         Ok(())
     }
 
@@ -857,11 +758,13 @@ impl LeafPage {
 }
 
 // Tiny helper view handed to the KeyBlockFormat
+#[cfg(test)]
 struct PageKeyRun<'a> {
     body: &'a [u8],
     fmt: &'a dyn KeyBlockFormat,
 }
 
+#[cfg(test)]
 impl<'a> PageKeyRun<'a> {
     fn seek(&self, needle: &[u8], scratch: &mut ScratchBuf) -> Result<usize, usize> {
         self.fmt.seek(self.body, needle, scratch)

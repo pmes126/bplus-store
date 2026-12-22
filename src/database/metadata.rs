@@ -42,30 +42,6 @@ pub struct MetadataPage {
     _padding: [u8; PADDING_SIZE],
 }
 
-/// Constructs a [`MetadataPage`] from individual field values.
-pub fn new_metadata_page(
-    root_id: u64,
-    id: u64,
-    txn_id: u64,
-    checksum: u64,
-    height: u64,
-    order: u64,
-    size: u64,
-) -> MetadataPage {
-    MetadataPage {
-        data: Metadata {
-            root_node_id: root_id,
-            id,
-            txn_id,
-            height,
-            order,
-            size,
-            checksum,
-        },
-        _padding: [0; PADDING_SIZE],
-    }
-}
-
 /// Constructs a [`MetadataPage`] by wrapping an existing [`Metadata`] value.
 pub fn new_metadata_page_with_object(meta: &Metadata) -> MetadataPage {
     MetadataPage {

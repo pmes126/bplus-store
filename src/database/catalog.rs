@@ -14,8 +14,6 @@ pub struct TreeMeta {
     pub key_encoding: KeyEncodingId,
     /// On-page key layout (e.g. Raw, PrefixRestarts).
     pub keyfmt_id: KeyFormat,
-    /// On-page layout version for forward compatibility.
-    pub format_version: u16,
     /// Page ID of metadata slot A.
     pub meta_a: u64,
     /// Page ID of metadata slot B.
@@ -24,8 +22,6 @@ pub struct TreeMeta {
     pub root_id: u64,
     /// Current height of the B+ tree.
     pub height: u64,
-    /// Order of the B+ tree (copied from the metadata page).
-    pub order: u64,
     /// Last manifest sequence number that modified this record.
     pub last_seq: u64,
 }
@@ -64,11 +60,6 @@ impl Catalog {
         self.by_name.get(name).and_then(|id| self.metas.get(id))
     }
 
-    /// Looks up a tree by its numeric ID.
-    pub fn get_by_id(&self, id: &TreeId) -> Option<&TreeMeta> {
-        self.metas.get(id)
-    }
-
     /// Applies a single manifest record to update the in-memory catalog state.
     pub fn replay_record(&mut self, rec: &ManifestRec) {
         match rec {
@@ -78,11 +69,11 @@ impl Catalog {
                 name,
                 key_encoding,
                 key_format,
-                encoding_version,
+                encoding_version: _,
                 meta_a,
                 meta_b,
                 root_id,
-                order,
+                order: _,
                 height,
                 size: _,
             } => {
@@ -94,12 +85,10 @@ impl Catalog {
                         name: name.clone(),
                         key_encoding: *key_encoding,
                         keyfmt_id: *key_format,
-                        format_version: *encoding_version,
                         meta_a: *meta_a,
                         meta_b: *meta_b,
                         root_id: *root_id,
                         height: *height,
-                        order: *order,
                         last_seq: *seq,
                     },
                 );

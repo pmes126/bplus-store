@@ -190,11 +190,6 @@ impl Db {
         }
     }
 
-    /// Drops the handle the way a crash would: the freelist snapshot is never
-    /// written, even when the last handle goes. Committed data is already
-    /// durable. The database (and its lock) is released once every [`Tree`]
-    /// handle is dropped too, so tests can reopen the directory in-process.
-    /// Makes every later `fdatasync` fail; for testing only.
     /// Returns the id of tree `name`; for testing only.
     #[cfg(test)]
     pub(crate) fn tree_id(&self, name: &str) -> u64 {
@@ -207,18 +202,24 @@ impl Db {
         self.database.deferred_pages()
     }
 
+    /// Makes every later `fdatasync` fail; for testing only.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn inject_flush_failure(&self) {
         self.database.inject_flush_failure();
     }
 
+    /// Makes every later manifest fsync fail; for testing only.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn inject_manifest_failure(&self) {
         self.database.inject_manifest_failure();
     }
 
+    /// Drops the handle the way a crash would: the freelist snapshot is never
+    /// written, even when the last handle goes. Committed data is already
+    /// durable. The database (and its lock) is released once every [`Tree`]
+    /// handle is dropped too, so tests can reopen the directory in-process.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn simulate_crash(self) {

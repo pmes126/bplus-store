@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::bplustree::NodeView;
 use crate::database::metadata::MetadataPage;
 use crate::layout::PAGE_SIZE;
@@ -146,10 +144,6 @@ impl PageStorage for TestStorage {
         Self: Sized,
     {
         Ok(Self::new())
-    }
-
-    fn close(&self) -> Result<(), std::io::Error> {
-        Ok(())
     }
 
     fn read_page(&self, _page_id: u64, target: &mut [u8; PAGE_SIZE]) -> Result<(), std::io::Error> {

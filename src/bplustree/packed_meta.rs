@@ -84,17 +84,6 @@ impl PackedMeta {
     pub fn txn_id(self) -> u64 {
         ((self.0 >> TXN_SHIFT) as u64) & TXN_MAX
     }
-
-    /// Returns the same triple with `txn_id` advanced by one — the next publish word.
-    ///
-    /// # Panics (debug only)
-    /// Debug-asserts the counter has not reached `TXN_MAX`.
-    #[inline]
-    pub fn with_next_txn(self, root_node_id: NodeId, height: u64) -> Self {
-        let next = self.txn_id() + 1;
-        debug_assert!(next <= TXN_MAX, "txn_id counter wrapped");
-        PackedMeta::new(root_node_id, height, next)
-    }
 }
 
 impl core::fmt::Debug for PackedMeta {
@@ -148,16 +137,6 @@ mod tests {
         let b = PackedMeta::new(500, 3, 11);
         assert_ne!(a.to_raw(), b.to_raw());
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn with_next_txn_advances_only_the_counter() {
-        let a = PackedMeta::new(500, 3, 10);
-        let b = a.with_next_txn(600, 4);
-        assert_eq!(b.txn_id(), 11);
-        assert_eq!(b.root_node_id(), 600);
-        assert_eq!(b.height(), 4);
-        assert_ne!(a.to_raw(), b.to_raw());
     }
 
     #[test]
