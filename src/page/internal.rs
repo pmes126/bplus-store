@@ -203,96 +203,40 @@ impl InternalPage {
         key: &[u8],
         right_child: u64,
     ) -> Result<(), PageError> {
-        if idx > self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx > count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // Plan splice in key block
-        let (range, repl) = self
-            .key_fmt()
-            .insert_plan(self.key_block(), idx, key, &mut scratch);
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize;
-
-        // Capacity: the new key block plus every child pointer after the change (one more key and one more child).
-        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
-        if !fits(keys_end_new, self.key_count() as usize + 2) {
+        let (range, repl) =
+            self.key_fmt()
+                .insert_plan(self.key_block(), idx, key, &mut ScratchBuf::new());
+        // One more key and one more child.
+        if !fits(self.keys_end() - range.len() + repl.len(), count + 2) {
             return Err(PageError::PageFull {});
         }
-
-        // 3) move children array by Δk to keep it flush after key block
-        self.move_child_dir(delta_k)?;
-
-        // 4) splice key block in-place (one copy_within + one copy)
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        self.set_key_block_len(new_len as u16);
-
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len;
-        let tail_dst = (tail_src_start as isize + delta_k) as usize;
-
-        self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
-
-        let hole_start = ks + range.start;
-        self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
-
-        // 5) insert child pointer at idx+1 (shift right by one)
-        // key_count is not yet incremented: key_count + 1 children are stored.
-        self.children_shift_right_from(idx + 1, self.key_count() as usize + 1);
+        self.splice_keys(range, &repl, self.children_len());
+        // key_count is not yet incremented: count + 1 children are stored.
+        self.children_shift_right_from(idx + 1, count + 1);
         self.write_child_at(idx + 1, right_child)?;
-
-        // 6) bump key_count
-        self.set_key_count(self.key_count() + 1);
-
-        // 7) let format adjust metadata (restart offsets etc.)
-
+        self.set_key_count(count as u16 + 1);
         Ok(())
     }
 
     /// Insert a new key at index `idx` (0..=key_count), shifting existing keys to the right.
     pub fn insert_key_at(&mut self, idx: usize, key: &[u8]) -> Result<(), PageError> {
-        if idx > self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx > count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // Plan splice in key block
-        let (range, repl) = self
-            .key_fmt()
-            .insert_plan(self.key_block(), idx, key, &mut scratch);
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize;
-
-        // Capacity: the new key block plus every child pointer after the change (one more key; its child slot is part of the layout).
-        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
-        if !fits(keys_end_new, self.key_count() as usize + 2) {
+        let (range, repl) =
+            self.key_fmt()
+                .insert_plan(self.key_block(), idx, key, &mut ScratchBuf::new());
+        // Room for the child the caller adds next (see `push_front`).
+        if !fits(self.keys_end() - range.len() + repl.len(), count + 2) {
             return Err(PageError::PageFull {});
         }
-
-        // 3) move children array by Δk to keep it flush after key block
-        self.move_child_dir(delta_k)?;
-
-        // 4) splice key block in-place (one copy_within + one copy)
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        self.set_key_block_len(new_len as u16);
-
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len;
-        let tail_dst = (tail_src_start as isize + delta_k) as usize;
-
-        self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
-
-        let hole_start = ks + range.start;
-        self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
-
-        // 5) bump key_count
-        self.set_key_count(self.key_count() + 1);
-
-        // 6) let format adjust metadata (restart offsets etc.)
-
+        self.splice_keys(range, &repl, self.children_len());
+        self.set_key_count(count as u16 + 1);
         Ok(())
     }
 
@@ -385,75 +329,34 @@ impl InternalPage {
 
     /// Delete the separator at index `idx` (and child at `idx+1`)
     pub fn delete_separator(&mut self, idx: usize) -> Result<(), PageError> {
-        if idx >= self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx >= count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // PLAN for key-block deletion
-        let (range, repl) = self
-            .key_fmt()
-            .delete_plan(self.key_block(), idx, &mut scratch); // same idea as insert_plan
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // capacity is fine when shrinking
-        // splice key block
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-
-        // remove child at idx+1
-        self.children_shift_left_from(idx + 1, self.key_count() as usize + 1);
-
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len + self.children_len(); // include children to move them
-        // too
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-        self.set_key_block_len(new_len as u16);
-
-        // dec key_count
-        self.set_key_count(self.key_count() - 1);
+        let (range, repl) =
+            self.key_fmt()
+                .delete_plan(self.key_block(), idx, &mut ScratchBuf::new());
+        // Drop child idx + 1, leaving `count` children to move with the keys.
+        self.children_shift_left_from(idx + 1, count + 1);
+        self.splice_keys(range, &repl, count * CHILD_ID_SIZE);
+        self.set_key_count(count as u16 - 1);
         Ok(())
     }
 
     /// overwrite key at index `idx` with new key bytes
     pub fn replace_key_at(&mut self, idx: usize, key_bytes: &[u8]) -> Result<(), PageError> {
-        if idx >= self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx >= count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, repl) = self
-            .key_fmt()
-            .replace_plan(kb, idx, key_bytes, &mut scratch); // same idea as insert_plan
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // Capacity: the new key block plus every child pointer after the change (same key and child counts).
-        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
-        if !fits(keys_end_new, self.key_count() as usize + 1) {
+        let (range, repl) =
+            self.key_fmt()
+                .replace_plan(self.key_block(), idx, key_bytes, &mut ScratchBuf::new());
+        // Same key and child counts.
+        if !fits(self.keys_end() - range.len() + repl.len(), count + 1) {
             return Err(PageError::PageFull {});
         }
-
-        // Shift the keys after the replaced one and the child pointers by Δk in
-        // one move. Moving the children first and the keys second, as before,
-        // overwrote the last keys whenever the new key was shorter (Δk < 0).
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        let tail_src_start = ks + range.end;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        let children_end = self.children_end();
-        self.buf
-            .copy_within(tail_src_start..children_end, tail_dst_start);
-        self.set_key_block_len(new_len as u16);
-
-        // Write the new key into its (resized) place.
-        let hole_start = ks + range.start;
-        self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
+        self.splice_keys(range, &repl, self.children_len());
         Ok(())
     }
 
@@ -462,30 +365,29 @@ impl InternalPage {
         idx: usize,
         scratch: &mut ScratchBuf,
     ) -> Result<Vec<u8>, PageError> {
+        let count = self.key_count() as usize;
+        if idx >= count {
+            return Err(PageError::IndexOutOfBounds {});
+        }
         let key = self
             .key_fmt()
             .decode_at(self.key_block(), idx, scratch)
             .to_vec();
-
-        // PLAN for key-block deletion
         let (range, repl) = self.key_fmt().delete_plan(self.key_block(), idx, scratch);
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // capacity is fine when shrinking
-        // splice key block
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len + self.children_len(); // include children to move them
-        // too
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-        self.set_key_block_len(new_len as u16);
-        self.set_key_count(self.key_count() - 1);
+        // Every child stays (see `delete_child_at`).
+        self.splice_keys(range, &repl, self.children_len());
+        self.set_key_count(count as u16 - 1);
         Ok(key)
+    }
+
+    /// Splices the key block (see [`crate::page::splice_key_block`]), moving
+    /// the first `tail_len` bytes of the child array with it, and records the
+    /// new length.
+    fn splice_keys(&mut self, range: std::ops::Range<usize>, repl: &[u8], tail_len: usize) {
+        let (start, len) = (self.keys_start(), self.key_block_len() as usize);
+        let new_len =
+            crate::page::splice_key_block(&mut self.buf, start, len, tail_len, range, repl);
+        self.set_key_block_len(new_len as u16);
     }
 
     /// Deletes the key at index `key_count() -1 `  without changing the child - used as a part of
@@ -576,27 +478,6 @@ impl InternalPage {
         self.buf.copy_within(src..src + bytes, dst);
     }
 
-    // Move the child pointer array by delta bytes (positive = right, negative = left)
-    fn move_child_dir(&mut self, delta_k: isize) -> Result<(), PageError> {
-        if delta_k == 0 {
-            return Ok(());
-        }
-        let base = self.children_base();
-        let end = self.children_end();
-        if delta_k > 0 {
-            let dk = delta_k as usize;
-            if end + dk > BUFFER_SIZE {
-                return Err(PageError::PageFull {});
-            }
-            self.buf.copy_within(base..end, base + dk);
-        } else {
-            let dk = (-delta_k) as usize;
-            let dst = base.saturating_sub(dk);
-            self.buf.copy_within(base..end, dst);
-        }
-        Ok(())
-    }
-
     // --------- key accessors ---------
     /// Return the *encoded key bytes* at index `idx`.
     #[inline]
@@ -636,14 +517,11 @@ impl InternalPage {
             moved_cldrn.push(self.read_child_at(i)?);
         }
 
-        // 3) Shrink this page's key block in place, moving the child array with it.
+        // 3) Replace this page's key block with the left part, moving the
+        //    child array with it; the children that moved right are dropped by
+        //    lowering the count.
         let old_len = kb.len();
-        let delta_k = left_kb.len() as isize - old_len as isize; // negative
-        self.move_child_dir(delta_k)?;
-        let ks = self.keys_start();
-        self.buf[ks..ks + left_kb.len()].copy_from_slice(&left_kb);
-        self.set_key_block_len(left_kb.len() as u16);
-        // The children after the kept ones are dropped by lowering the count.
+        self.splice_keys(0..old_len, &left_kb, self.children_len());
         self.set_key_count(split_idx as u16);
 
         // 4) Init the right page with the right key-block

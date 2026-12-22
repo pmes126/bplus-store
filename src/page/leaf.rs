@@ -246,51 +246,20 @@ impl LeafPage {
         key_enc: &[u8],
         val_bytes: &[u8],
     ) -> Result<(), PageError> {
-        if idx > self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx > count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // scratch
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, insert_bytes) = self.key_fmt().insert_plan(kb, idx, key_enc, &mut scratch);
-        let delta_k = insert_bytes.len() as isize;
-
-        // CAPACITY
-        let keys_end_old = self.keys_end();
-        let keys_end_new = (keys_end_old as isize + delta_k) as usize;
-        let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        self.make_room(slots_end_new, val_bytes.len())?;
-
-        // Move slot dir by Δk to stay flush
-        self.move_slot_dir(delta_k)?;
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        self.set_key_block_len(new_len as u16);
-
-        // shift tail
-        let tail_src_start = ks + range.start;
-        let tail_src_end = ks + old_len;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-
-        // write replacement bytes
-        let hole_start = ks + range.start;
-
-        self.buf[hole_start..hole_start + insert_bytes.len()].copy_from_slice(&insert_bytes);
-
-        // Append value + insert slot
+        let (range, repl) =
+            self.key_fmt()
+                .insert_plan(self.key_block(), idx, key_enc, &mut ScratchBuf::new());
+        // One more key, slot and value.
+        let keys_end_new = self.keys_end() - range.len() + repl.len();
+        self.make_room(keys_end_new + (count + 1) * SLOT_SIZE, val_bytes.len())?;
+        self.splice_keys(range, &repl, count * SLOT_SIZE);
         let (val_off, val_len) = self.alloc_value_tail(val_bytes)?;
         self.slot_dir_insert(idx, LeafSlot { val_off, val_len })?;
-        self.set_key_count(self.key_count() + 1);
+        self.set_key_count(count as u16 + 1);
         Ok(())
     }
 
@@ -313,46 +282,23 @@ impl LeafPage {
 
     /// overwrite key at index `idx` with new key bytes
     pub fn replace_key_at(&mut self, idx: usize, key_bytes: &[u8]) -> Result<(), PageError> {
-        if idx >= self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx >= count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, repl) = self
-            .key_fmt()
-            .replace_plan(kb, idx, key_bytes, &mut scratch); // same idea as insert_plan
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // CAPACITY
-        let keys_end_old = self.keys_end();
-        let keys_end_new = (keys_end_old as isize + delta_k) as usize;
-        let slots_end_new = keys_end_new + self.key_count() as usize * SLOT_SIZE;
-        self.make_room(slots_end_new, 0)?;
-
-        // Shift the keys after the replaced one and the slot directory by Δk in
-        // one move. Moving the slots first and the keys second, as before,
-        // overwrote the last keys whenever the new key was shorter (Δk < 0).
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = (old_len as isize + delta_k) as usize;
-        let tail_src_start = ks + range.end;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        let slots_end = self.slots_end();
-        self.buf
-            .copy_within(tail_src_start..slots_end, tail_dst_start);
-        self.set_key_block_len(new_len as u16);
-
-        // Write the new key into its (resized) place.
-        let hole_start = ks + range.start;
-        self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
+        let (range, repl) =
+            self.key_fmt()
+                .replace_plan(self.key_block(), idx, key_bytes, &mut ScratchBuf::new());
+        let keys_end_new = self.keys_end() - range.len() + repl.len();
+        self.make_room(keys_end_new + count * SLOT_SIZE, 0)?;
+        self.splice_keys(range, &repl, count * SLOT_SIZE);
         Ok(())
     }
 
     /// delete key and return its encoded bytes at index `idx`
     pub fn delete_key_at(&mut self, idx: usize, _scratch: &mut [u8]) -> Result<Vec<u8>, PageError> {
-        if idx >= self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx >= count {
             return Err(PageError::IndexOutOfBounds {});
         }
         let mut scratch = ScratchBuf::new();
@@ -360,32 +306,11 @@ impl LeafPage {
             .key_fmt()
             .decode_at(self.key_block(), idx, &mut scratch)
             .to_vec();
-
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, repl) = self.key_fmt().delete_plan(kb, idx, &mut scratch); // same idea as insert_plan
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
-        let ks = self.keys_start();
-        let new_len: u16 = (self.key_block_len() as isize + delta_k)
-            .try_into()
-            .map_err(|_e| PageError::CorruptedData {
-                msg: "block length out of range".to_string(),
-            })?;
-
-        // Shift tail part
-        let tail_src_start = ks + range.end;
-        let tail_src_end = self.slots_end(); // shift everthing in the key block + slot dir
-        let tail_dst = ks + range.start;
-        self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
-
-        // Adjust key block length
-        self.set_key_count(self.key_count().saturating_sub(1));
-        self.set_key_block_len(new_len);
+        let (range, repl) = self
+            .key_fmt()
+            .delete_plan(self.key_block(), idx, &mut scratch);
+        self.splice_keys(range, &repl, count * SLOT_SIZE);
+        self.set_key_count(count as u16 - 1);
         Ok(key)
     }
 
@@ -444,43 +369,16 @@ impl LeafPage {
 
     /// Append a key, value  pair, can be used during bulk loading.
     pub fn append(&mut self, key_enc: &[u8], val: &[u8]) -> Result<(), PageError> {
-        // plan as an append
-        let kb = self.key_block();
-        let (range, repl) = self.key_fmt().insert_plan(
-            kb,
-            self.key_count() as usize,
-            key_enc,
-            &mut ScratchBuf::new(),
-        );
-        debug_assert_eq!(range.start, kb.len());
-        debug_assert_eq!(range.end, kb.len());
-        let delta_k = repl.len() as isize;
-
-        // capacity check: keys grow by delta_k; slots grow by 1; values by val.len()
-        let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
-        let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        self.make_room(slots_end_new, val.len())?;
-
-        // move slot dir by delta_k (kept flush)
-        self.move_slot_dir(delta_k)?;
-
-        // append key bytes (no tail shift)
-        let ks = self.keys_start();
-        let old_len = self.key_block_len() as usize;
-        let new_len = old_len + repl.len();
-        self.buf[ks + old_len..ks + new_len].copy_from_slice(&repl);
-        self.set_key_block_len(new_len as u16);
-
-        // append value + write slot at the end
-        let (off, len) = self.alloc_value_tail(val)?;
-        self.write_slot(
-            self.key_count() as usize,
-            LeafSlot {
-                val_off: off,
-                val_len: len,
-            },
-        )?;
-        self.set_key_count(self.key_count() + 1);
+        let count = self.key_count() as usize;
+        let (range, repl) =
+            self.key_fmt()
+                .insert_plan(self.key_block(), count, key_enc, &mut ScratchBuf::new());
+        let keys_end_new = self.keys_end() - range.len() + repl.len();
+        self.make_room(keys_end_new + (count + 1) * SLOT_SIZE, val.len())?;
+        self.splice_keys(range, &repl, count * SLOT_SIZE);
+        let (val_off, val_len) = self.alloc_value_tail(val)?;
+        self.write_slot(count, LeafSlot { val_off, val_len })?;
+        self.set_key_count(count as u16 + 1);
         Ok(())
     }
 
@@ -514,40 +412,28 @@ impl LeafPage {
 
     /// Delete key and value at index `idx`.
     pub fn delete_at(&mut self, idx: usize) -> Result<(), PageError> {
-        if idx >= self.key_count() as usize {
+        let count = self.key_count() as usize;
+        if idx >= count {
             return Err(PageError::IndexOutOfBounds {});
         }
-        let mut scratch = ScratchBuf::new();
-
-        // Plan and get delta_k
-        let kb = self.key_block(); // &[u8]
-        let (range, repl) = self.key_fmt().delete_plan(kb, idx, &mut scratch); // same idea as insert_plan
-        let delta_k = repl.len() as isize - (range.end - range.start) as isize; // usually negative
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
-        let ks = self.keys_start();
-        let new_len: u16 = (self.key_block_len() as isize + delta_k)
-            .try_into()
-            .map_err(|_e| PageError::CorruptedData {
-                msg: "block length out of range".to_string(),
-            })?;
-
-        // remove value slot
+        let (range, repl) =
+            self.key_fmt()
+                .delete_plan(self.key_block(), idx, &mut ScratchBuf::new());
+        // Drop slot idx, leaving `count - 1` slots to move with the keys.
         self.slot_dir_remove(idx)?;
-        // Shift tail part
-        let tail_src_start = ks + range.end;
-        let tail_src_end = self.slots_end(); // shift everthing in the key block + slot dir
-        let tail_dst = ks + range.start;
-        self.buf.copy_within(tail_src_start..tail_src_end, tail_dst);
+        self.splice_keys(range, &repl, (count - 1) * SLOT_SIZE);
+        self.set_key_count(count as u16 - 1);
+        self.compact_values()
+    }
 
-        // Adjust key block length
-        self.set_key_count(self.key_count().saturating_sub(1));
-        self.set_key_block_len(new_len);
-        self.compact_values()?;
-        Ok(())
+    /// Splices the key block (see [`crate::page::splice_key_block`]), moving
+    /// the first `tail_len` bytes of the slot directory with it, and records
+    /// the new length.
+    fn splice_keys(&mut self, range: std::ops::Range<usize>, repl: &[u8], tail_len: usize) {
+        let (start, len) = (self.keys_start(), self.key_block_len() as usize);
+        let new_len =
+            crate::page::splice_key_block(&mut self.buf, start, len, tail_len, range, repl);
+        self.set_key_block_len(new_len as u16);
     }
 
     // -------- compaction (optional) --------
@@ -588,18 +474,6 @@ impl LeafPage {
 
     // ====== internals ======
     // ---- slot dir ops ----
-
-    // Move the entire slot directory by Δk bytes to keep it flush with the key block.
-    fn move_slot_dir(&mut self, delta_k: isize) -> Result<(), PageError> {
-        if delta_k == 0 {
-            return Ok(());
-        }
-        let from = self.slots_base();
-        let to = self.slots_end();
-        let dst = (from as isize + delta_k) as usize;
-        self.buf.copy_within(from..to, dst);
-        Ok(())
-    }
 
     fn slot_off_for(&self, idx: usize) -> usize {
         self.slots_base() + idx * SLOT_SIZE
@@ -709,14 +583,11 @@ impl LeafPage {
             moved_slots.push(self.read_slot(i)?);
         }
 
-        // 3) Shrink left page's key-block in place (move slot-dir by Δk and overwrite)
+        // 3) Replace this page's key block with the left part, moving the slot
+        //    directory with it; the slots that moved right are dropped by
+        //    lowering the count.
         let old_len = kb.len();
-        let delta_k = left_kb.len() as isize - old_len as isize; // negative
-        self.move_slot_dir(delta_k)?;
-        let ks = self.keys_start();
-        self.buf[ks..ks + left_kb.len()].copy_from_slice(&left_kb);
-        self.set_key_block_len(left_kb.len() as u16);
-        // Reduce key_count to the left count; we don't need to physically shift slots—just drop count.
+        self.splice_keys(0..old_len, &left_kb, key_count * SLOT_SIZE);
         self.set_key_count(split_idx as u16);
 
         // 4) Init the right page with the right key-block
