@@ -313,7 +313,7 @@ the order is reached.
 | `insert_at`/`replace_at` → `PageFull` | split leaf, retry from new root |
 | `keys_len() > max_keys` | split leaf, propagate |
 | `insert_separator_at` → `PageFull` | split internal node around the new separator, by bytes (`split_with_separator`) |
-| borrow target full | skip borrow, try merge |
+| borrow does not fit (the receiving node, or the parent's new separator, which can be much longer) | skip borrow, try merge; a borrow runs on copies and changes nothing unless every step fits |
 | leaf merge would not fit (`can_merge_physically`) | skip merge |
 | internal merge (separator included) exceeds `max_keys` or a page | skip merge; built on a copy, so the parent is unchanged |
 | neither borrow nor merge possible | keep the node underfull |

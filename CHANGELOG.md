@@ -10,6 +10,20 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+### Fixed
+- **Keys of mixed lengths could become unreachable.** Replacing a key with a
+  shorter one in a page moved the child pointers (or the leaf's slot directory)
+  before the keys after it, overwriting the last keys. Borrowing on delete
+  replaces the parent's separator this way, so a separator could be corrupted:
+  lookups then missed keys that a scan still returned.
+- **Deletes could fail with `PageFull`.** A borrow replaces the parent's
+  separator, possibly with a much longer key; if the parent had no room, the
+  delete failed, and retrying failed the same way. A borrow now runs on copies
+  and is skipped, changing nothing, when any step does not fit; the delete then
+  merges or leaves the node underfull.
+- **Borrowing into a nearly full internal node panicked.** `push_front` shifted
+  one child pointer too many, past the end of the page.
+
 ## [1.0.1] - 2026-12-22
 Bug fixes from an external review of 1.0.0. The API and the on-disk format are
 unchanged.

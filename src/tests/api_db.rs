@@ -757,7 +757,14 @@ fn mixed_key_lengths_match_model() {
     use std::collections::BTreeMap;
 
     const LENS: [usize; 8] = [8, 9, 16, 64, 200, 600, 1000, 1300];
-    for seed in 0..4u64 {
+    // Small orders too: at order 64 long keys leave ~10 entries per leaf, and a
+    // borrow needs a sibling with more than 32, so borrows never happen. Order
+    // 5 seed 0 shortened a separator in place (replace_key_at); order 16 seed
+    // 1 borrowed into a nearly full internal node (push_front).
+    for (order, seed) in [3u64, 5, 8, 16, 64]
+        .into_iter()
+        .flat_map(|o| (0..4u64).map(move |s| (o, s)))
+    {
         let mut rng = StdRng::seed_from_u64(seed);
         let n = 1500usize;
         // Each id keeps one key; its length is fixed per id.
@@ -771,7 +778,7 @@ fn mixed_key_lengths_match_model() {
 
         let dir = TempDir::new().unwrap();
         let db = Db::open(dir.path()).unwrap();
-        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", order).unwrap();
         let mut model = BTreeMap::new();
         let check = |model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str| {
             let scan: Vec<(Vec<u8>, Vec<u8>)> = t
@@ -785,7 +792,7 @@ fn mixed_key_lengths_match_model() {
                         .iter()
                         .zip(model)
                         .all(|(a, b)| a.0 == *b.0 && a.1 == *b.1),
-                "seed {seed}: tree differs from model {what}"
+                "order {order}, seed {seed}: tree differs from model {what}"
             );
         };
 
@@ -807,13 +814,13 @@ fn mixed_key_lengths_match_model() {
                 t.put(&keys[id], &v).unwrap();
                 model.insert(keys[id].clone(), v);
             } else {
-                let deleted = t
-                    .delete(&keys[id])
-                    .unwrap_or_else(|e| panic!("seed {seed}: delete at step {step}: {e:?}"));
+                let deleted = t.delete(&keys[id]).unwrap_or_else(|e| {
+                    panic!("order {order}, seed {seed}: delete at step {step}: {e:?}")
+                });
                 assert_eq!(
                     deleted,
                     model.remove(&keys[id]).is_some(),
-                    "seed {seed}, step {step}"
+                    "order {order}, seed {seed}, step {step}"
                 );
             }
             if step % 250 == 0 {
@@ -827,9 +834,10 @@ fn mixed_key_lengths_match_model() {
         left.shuffle(&mut rng);
         for (i, k) in left.iter().enumerate() {
             assert!(
-                t.delete(k)
-                    .unwrap_or_else(|e| panic!("seed {seed}: final delete #{i}: {e:?}")),
-                "seed {seed}: final delete #{i} found nothing"
+                t.delete(k).unwrap_or_else(|e| panic!(
+                    "order {order}, seed {seed}: final delete #{i}: {e:?}"
+                )),
+                "order {order}, seed {seed}: final delete #{i} found nothing"
             );
             model.remove(k);
             if i % 100 == 0 {
@@ -839,6 +847,34 @@ fn mixed_key_lengths_match_model() {
         check(&model, "at the end");
         assert_eq!(t.len().unwrap(), 0);
     }
+}
+
+/// A borrow replaces the parent's separator with the borrowed key, which can
+/// be much longer than the old one. If the parent has no room, the borrow
+/// must be skipped (merge or leave underfull), not fail the delete.
+#[test]
+fn delete_when_borrow_separator_does_not_fit_in_parent() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 5).unwrap();
+    for i in 0..=10u8 {
+        let len = if matches!(i, 2 | 4 | 6) { 1300 } else { 1 };
+        t.put(&vec![i; len], &vec![0]).unwrap();
+    }
+    t.put(&vec![7; 1000], &vec![0]).unwrap();
+    assert!(t.delete(&vec![10]).unwrap());
+    assert!(t.delete(&vec![9]).unwrap());
+    let keys: Vec<Vec<u8>> = t
+        .range_from(&Vec::new())
+        .unwrap()
+        .map(|e| e.unwrap().0)
+        .collect();
+    let mut expect: Vec<Vec<u8>> = (0..=8u8)
+        .map(|i| vec![i; if matches!(i, 2 | 4 | 6) { 1300 } else { 1 }])
+        .collect();
+    expect.push(vec![7; 1000]);
+    expect.sort();
+    assert_eq!(keys, expect);
 }
 
 // ---------------------------------------------------------------------------
