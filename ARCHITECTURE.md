@@ -135,9 +135,26 @@ root_node_id | tree_id | txn_id | height | order | size | crc32c
 
 Each metadata write goes to the other slot from the tree's previous write, leaving the
 last record intact; open uses the slot with the higher `txn_id` and resumes alternation
-from it. Both slots must pass their CRC: if one fails, the tree cannot be opened. This
-is by design: open cannot tell a write torn by a crash from a slot that went bad later,
-whose other slot may be stale (see ROADMAP, *Known limitations*).
+from it. If one slot fails its CRC (a torn write, or damage after the fact), the tree
+opens from the other.
+
+That is safe because both records always name intact trees. A page a commit replaces is
+still used by older records, so it stays allocated until no record that may be in a slot
+after a crash points at it. Writes are numbered per tree; once every write up to `d` is
+durable, the slots hold write `d - 1` or later, so a page replaced by commit `c` is freed
+once write `d - 1` has `txn_id ≥ c` (and, as always, no reader can reach it). Freeing on
+write `d` instead, as a single protected slot would, lets the next commit reuse pages the
+older record uses; a crash before that commit's metadata write, then a damaged newest slot,
+would open a corrupt tree. The cost is one commit's replaced pages (O(height)) held per
+tree. The bookkeeping (`MetaWrites`: write numbers, durable mark, held pages) shares the
+per-tree metadata mutex.
+
+Open makes both slots of every tree hold its newest valid record (writing the other slot
+if it differs or is bad, then one fsync), and a clean close copies each written tree's
+record into its other slot and frees the held pages. Each session then starts with equal
+slots, the freelist rebuild walks one root per tree, and nothing held is lost across a
+restart. A database written by 1.0.x gets its slots made equal on the first open; writing
+it with 1.0.x again drops the protection until the next open by a later version.
 
 ### Freelist snapshot (format v2)
 
@@ -176,7 +193,7 @@ while removing a tree, so a tree being dropped cannot be re-registered.
 
 ### Dropping a tree
 
-0. Read the tree's metadata. If it is unreadable, refuse with `DatabaseError::Corruption`
+0. Read the tree's metadata. If neither slot is readable, refuse with `DatabaseError::Corruption`
    and change nothing: only the metadata names the committed root, and the catalog's root
    (from the last open, or the manifest's initial root) has since been replaced, so its
    pages may belong to other trees.
@@ -185,9 +202,10 @@ while removing a tree, so a tree being dropped cannot be re-registered.
 2. Append `DeleteTree` to the manifest and fsync (a failure poisons the database).
 3. Remove the tree from the catalog and the registry.
 4. Re-read the metadata (commits may have landed since step 0) and retire the node pages
-   reachable from its root through the epoch manager, like pages replaced by a commit, so
-   an iterator already open on the tree reads its snapshot to the end. If the metadata has
-   become unreadable since step 0, the node pages are left allocated rather than guessed.
+   reachable from its root, and those the tree held for its other slot, through the epoch
+   manager, like pages replaced by a commit, so
+   an iterator already open on the tree reads its snapshot to the end. If neither slot is
+   readable any more, the node pages are left allocated rather than guessed.
 5. Free its two metadata pages (only the tree's own commits write them, and its gate is
    closed).
 
@@ -352,7 +370,8 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
 2. Replay staged writes on COW copies from that word's root; unpin.
 3. CAS the committed word (SeqCst), expecting the word loaded in step 1.
    ├─ success: fdatasync node pages → write metadata if newest (ordering guard) → fdatasync
-   │           → advance epoch → retire replaced pages → one pass reclaims pages no reader can see
+   │           → advance epoch → hold replaced pages; retire those no slot can need (see
+   │           A/B slots) → one pass reclaims pages no reader can see
    │           (any failure here: CommitError::NotDurable, see Fail-stop)
    └─ failure: retire speculative pages at epoch 0 → CommitError::RebaseRequired;
                WriteTransaction retries from the new root (MAX_COMMIT_RETRIES = 10)
@@ -585,7 +604,8 @@ in SQLite, LMDB, and RocksDB.
 
 1. Validate the superblock.
 2. Replay the manifest into the catalog.
-3. Reconcile each tree with its newer metadata slot.
+3. Reconcile each tree with its newest valid metadata slot, and make both slots hold that
+   record (one fsync for all trees). With one bad slot the tree opens from the other.
 4. Restore the page allocator (`recover_page_allocator`), whose state is not persisted per
    commit:
    - **High-water mark** ≥ data file length in pages, so no existing page is handed out
@@ -597,7 +617,7 @@ in SQLite, LMDB, and RocksDB.
      high-water mark that is neither reached nor a metadata page is free. Liveness is
      tracked in a bitmap (`PageBitmap`). An undecodable node, an out-of-range ID, or a page
      reached twice (two parents or a cycle) fails the open with
-     `DatabaseError::Corruption`, before anything is written. A tree whose metadata is
+     `DatabaseError::Corruption`, before anything is written. A tree with both slots
      unreadable is not walked: the catalog only has its initial root, which commits have
      freed and another tree may now use. Its node pages become free and the tree is lost.
    - **Delete the snapshot** and fsync the directory before the first allocation, so a
@@ -606,8 +626,9 @@ in SQLite, LMDB, and RocksDB.
 ### Closing
 
 `Db` and every `Tree` hold an `Arc<Database>`. Shutdown is `Database`'s `Drop`, which runs
-when the last handle is dropped: it frees the pages still deferred by the epoch manager,
-writes the freelist snapshot, then the lock file is released as its field drops. No handle
+when the last handle is dropped: it copies each written tree's metadata into its other
+slot and fsyncs, frees the pages trees held for those slots and those still deferred by the
+epoch manager, writes the freelist snapshot, then the lock file is released as its field drops. No handle
 exists at that point, so no write can follow the snapshot and no reader is pinned; this
 needs no gate. Freeing the deferred pages matters: pages retired while a reader was pinned
 wait for a later commit's reclaim pass, and with a valid snapshot the next open does not

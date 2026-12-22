@@ -878,6 +878,292 @@ fn delete_when_borrow_separator_does_not_fit_in_parent() {
 }
 
 // ---------------------------------------------------------------------------
+// Metadata slot fallback
+// ---------------------------------------------------------------------------
+
+/// `txn_id` of the record in a metadata slot, read straight from the file
+/// (opening the database would make the slots equal).
+fn slot_txn(dir: &std::path::Path, slot: u64) -> u64 {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(dir.join("data.db")).unwrap();
+    let mut buf = [0u8; 8];
+    // Metadata: root_node_id, id, txn_id, ...
+    file.read_exact_at(&mut buf, slot * crate::layout::PAGE_SIZE as u64 + 16)
+        .unwrap();
+    u64::from_le_bytes(buf)
+}
+
+fn slot_bytes(dir: &std::path::Path, slot: u64) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(dir.join("data.db")).unwrap();
+    let mut buf = vec![0u8; crate::layout::PAGE_SIZE];
+    file.read_exact_at(&mut buf, slot * crate::layout::PAGE_SIZE as u64)
+        .unwrap();
+    buf
+}
+
+fn damage_slot(dir: &std::path::Path, slot: u64) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("data.db"))
+        .unwrap();
+    file.write_all_at(&[0xAB; 64], slot * crate::layout::PAGE_SIZE as u64)
+        .unwrap();
+}
+
+/// Runs single-put commits that overwrite and delete keys, so commits free
+/// pages and later ones reuse them, then crashes. Returns the slots ordered
+/// (newest, older), and the contents as of the last commit and the one
+/// before it, which are the two records in the slots.
+fn churn_then_crash(
+    dir: &std::path::Path,
+) -> (
+    (u64, u64),
+    std::collections::BTreeMap<u64, String>,
+    std::collections::BTreeMap<u64, String>,
+) {
+    use std::collections::BTreeMap;
+    let db = Db::open(dir).unwrap();
+    let t = db.create_tree::<u64, String>("t", 8).unwrap();
+    let mut model = BTreeMap::new();
+    let mut before_last = BTreeMap::new();
+    for round in 0..6u64 {
+        for k in 0..300u64 {
+            before_last = model.clone();
+            if (k + round) % 5 == 0 {
+                t.delete(&k).unwrap();
+                model.remove(&k);
+            } else {
+                let v = format!("r{round}-{k}-{}", "x".repeat((k % 40) as usize));
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+        }
+    }
+    let (a, b) = db.meta_pages("t");
+    drop(t);
+    db.simulate_crash();
+    let slots = if slot_txn(dir, a) > slot_txn(dir, b) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(slot_txn(dir, slots.0), slot_txn(dir, slots.1) + 1);
+    (slots, model, before_last)
+}
+
+fn scan(t: &crate::api::Tree<u64, String>) -> std::collections::BTreeMap<u64, String> {
+    t.range_from(&0).unwrap().map(|e| e.unwrap()).collect()
+}
+
+/// The case a single protected slot cannot handle: the newest record is lost
+/// after commits have freed and reused pages. The older record's tree must
+/// still be intact, so open falls back to it.
+#[test]
+fn damaged_newest_slot_opens_the_previous_commit() {
+    let dir = TempDir::new().unwrap();
+    let ((newest, _), _, before_last) = churn_then_crash(dir.path());
+    damage_slot(dir.path(), newest);
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(scan(&t), before_last);
+    assert_eq!(t.len().unwrap(), before_last.len() as u64);
+    // The tree keeps working, and its pages are not handed out again.
+    for k in 0..300u64 {
+        t.put(&(k + 10_000), &format!("new-{k}")).unwrap();
+    }
+    for (k, v) in &before_last {
+        assert_eq!(t.get(k).unwrap().as_ref(), Some(v), "key {k}");
+    }
+    drop(t);
+    db.close().unwrap();
+    assert_every_page_accounted(dir.path(), "after fallback");
+}
+
+/// The window where the older slot's tree is in danger: the next commit has
+/// written its pages, reusing pages freed earlier, but crashed before its
+/// metadata write replaced that slot. If the newest slot is then damaged,
+/// open falls back to the older record, whose pages must not have been
+/// reused. (A failed flush stops the commit after its page writes, as a crash
+/// would.)
+#[test]
+fn damaged_newest_slot_after_a_crash_mid_commit_opens_the_previous_commit() {
+    use std::collections::BTreeMap;
+    let dir = TempDir::new().unwrap();
+    let (slots, before_last) = {
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<u64, String>("t", 8).unwrap();
+        let mut model = BTreeMap::new();
+        let mut before_last = BTreeMap::new();
+        for round in 0..4u64 {
+            for k in 0..300u64 {
+                before_last = model.clone();
+                let v = format!("r{round}-{k}");
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+        }
+        // The next commits write pages (reusing freed ones), then fail.
+        db.inject_flush_failure();
+        for k in 0..300u64 {
+            if t.put(&k, &"lost".to_string()).is_err() {
+                break;
+            }
+        }
+        let slots = db.meta_pages("t");
+        drop(t);
+        db.simulate_crash();
+        (slots, before_last)
+    };
+    let (a, b) = slots;
+    let newest = if slot_txn(dir.path(), a) > slot_txn(dir.path(), b) {
+        a
+    } else {
+        b
+    };
+    damage_slot(dir.path(), newest);
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(scan(&t), before_last);
+    drop(t);
+    db.close().unwrap();
+    assert_every_page_accounted(dir.path(), "after fallback");
+}
+
+#[test]
+fn damaged_older_slot_opens_the_last_commit() {
+    let dir = TempDir::new().unwrap();
+    let ((_, older), model, _) = churn_then_crash(dir.path());
+    damage_slot(dir.path(), older);
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(scan(&t), model);
+}
+
+#[test]
+fn open_and_clean_close_leave_equal_slots() {
+    let dir = TempDir::new().unwrap();
+    let ((newest, older), model, _) = churn_then_crash(dir.path());
+    assert_ne!(
+        slot_bytes(dir.path(), newest),
+        slot_bytes(dir.path(), older)
+    );
+
+    // Open repairs the slots: both hold the newest record.
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(
+        slot_bytes(dir.path(), newest),
+        slot_bytes(dir.path(), older)
+    );
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    assert_eq!(scan(&t), model);
+    for k in 0..200u64 {
+        t.put(&k, &format!("again-{k}")).unwrap();
+    }
+    drop(t);
+    db.close().unwrap();
+    assert_eq!(
+        slot_bytes(dir.path(), newest),
+        slot_bytes(dir.path(), older)
+    );
+    assert_every_page_accounted(dir.path(), "after clean close");
+}
+
+/// Concurrent writers on one tree: some commits skip their metadata write
+/// (a newer one covered it), so slots and commits do not pair up one to one.
+/// Whichever slot survives, its tree must be intact.
+#[test]
+fn damaged_slot_after_concurrent_writers_opens_an_intact_tree() {
+    for damage_newest in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let (a, b) = {
+            let db = Db::open(dir.path()).unwrap();
+            let t = db.create_tree::<u64, String>("t", 8).unwrap();
+            std::thread::scope(|s| {
+                for w in 0..4u64 {
+                    let t = &t;
+                    s.spawn(move || {
+                        // A commit that keeps losing the CAS race is aborted;
+                        // the caller retries it.
+                        let retry = |op: &dyn Fn() -> Result<(), ApiError>| loop {
+                            match op() {
+                                Err(ApiError::TxnAborted) => {}
+                                r => break r.unwrap(),
+                            }
+                        };
+                        for round in 0..3u64 {
+                            for i in 0..150u64 {
+                                let k = w * 1000 + i;
+                                retry(&|| t.put(&k, &format!("{k}-{round}")));
+                                if i % 7 == round {
+                                    retry(&|| t.delete(&k).map(|_| ()));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            let slots = db.meta_pages("t");
+            drop(t);
+            db.simulate_crash();
+            slots
+        };
+        let newest = if slot_txn(dir.path(), a) > slot_txn(dir.path(), b) {
+            a
+        } else {
+            b
+        };
+        let damaged = if damage_newest {
+            newest
+        } else if newest == a {
+            b
+        } else {
+            a
+        };
+        damage_slot(dir.path(), damaged);
+
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.open_tree::<u64, String>("t").unwrap();
+        let entries = scan(&t);
+        assert_eq!(t.len().unwrap(), entries.len() as u64);
+        for (k, v) in &entries {
+            assert!(
+                v.starts_with(&format!("{k}-")),
+                "damage_newest {damage_newest}: key {k} has value {v}"
+            );
+        }
+        drop(t);
+        db.close().unwrap();
+        assert_every_page_accounted(dir.path(), "after concurrent writers");
+    }
+}
+
+#[test]
+fn drop_tree_frees_the_pages_held_for_the_other_slot() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let keep = db.create_tree::<u64, String>("keep", 8).unwrap();
+        let t = db.create_tree::<u64, String>("t", 8).unwrap();
+        for round in 0..3u64 {
+            for k in 0..300u64 {
+                t.put(&k, &format!("{round}-{k}")).unwrap();
+                keep.put(&k, &format!("{round}-{k}")).unwrap();
+            }
+        }
+        drop(t);
+        db.drop_tree("t").unwrap();
+        drop(keep);
+        db.close().unwrap();
+    }
+    assert_every_page_accounted(dir.path(), "after drop_tree");
+}
+
+// ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
 
@@ -3226,17 +3512,20 @@ fn crash_with_unreadable_metadata_opens_and_keeps_other_trees() {
             b.put(&k, &format!("b{k}")).unwrap();
         }
     }
-    let (meta_a, _) = {
+    // Both slots: with one bad, the tree opens from the other.
+    let slots: [u64; 2] = {
         let db = database::open::<FilePageStorage, _>(dir.path()).unwrap();
         db.skip_snapshot_on_drop();
-        db.meta_pages("a")
+        db.meta_pages("a").into()
     };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(dir.path().join("data.db"))
         .unwrap();
-    file.write_all_at(&[0xAB; 64], meta_a * crate::layout::PAGE_SIZE as u64)
-        .unwrap();
+    for slot in slots {
+        file.write_all_at(&[0xAB; 64], slot * crate::layout::PAGE_SIZE as u64)
+            .unwrap();
+    }
     drop(file);
 
     let db = Db::open(dir.path()).unwrap();
@@ -3273,16 +3562,20 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
             b.put(&k, &format!("b{k}")).unwrap();
         }
     }
-    // Reopen from the snapshot (no tree walk), then damage one slot of `a`.
-    let (meta_a, _) = database::open::<FilePageStorage, _>(dir.path())
+    // Reopen from the snapshot (no tree walk), then damage both slots of `a`
+    // (with one bad, the tree opens from the other).
+    let slots: [u64; 2] = database::open::<FilePageStorage, _>(dir.path())
         .unwrap()
-        .meta_pages("a");
+        .meta_pages("a")
+        .into();
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(dir.path().join("data.db"))
         .unwrap();
-    file.write_all_at(&[0xAB; 64], meta_a * crate::layout::PAGE_SIZE as u64)
-        .unwrap();
+    for slot in slots {
+        file.write_all_at(&[0xAB; 64], slot * crate::layout::PAGE_SIZE as u64)
+            .unwrap();
+    }
     drop(file);
 
     let db = Db::open(dir.path()).unwrap();

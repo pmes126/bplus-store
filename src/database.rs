@@ -360,6 +360,22 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         // After a poison the in-memory freelist may list pages the durable
         // roots still use; the next open must rebuild it instead.
         self.check_poisoned()?;
+        // Trees hold the pages their last commits replaced while the other
+        // metadata slot may point at them. Copy each tree's committed record
+        // into that slot, make it durable, and the held pages are free: the
+        // snapshot can list them, and the next open finds equal slots. Called
+        // only at shutdown (`Drop`, `Db::close`), when no write is in flight.
+        let mut held = Vec::new();
+        for open in self.open_trees.lock().unwrap().values() {
+            held.extend(
+                open.tree
+                    .mirror_metadata()
+                    .map_err(|e| DatabaseError::Io(std::io::Error::other(e.to_string())))?,
+            );
+        }
+        self.meta_storage.flush()?;
+        self.epoch_mgr
+            .add_reclaim_candidates(self.epoch_mgr.current(), held);
         // Pages retired while a reader was pinned stay deferred until a later
         // commit's reclaim pass. Without one before shutdown they would be in
         // neither the freelist nor a tree, and a valid snapshot means the next
@@ -557,14 +573,18 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         let mut manifest = self.manifest.lock().unwrap();
         let seq = self.append_manifest(&mut manifest, ManifestRec::DeleteTree { seq: 0, id })?;
 
-        {
+        // Pages the tree held for its other metadata slot: the walk below
+        // finds only those of the newest record.
+        let held = {
             let mut open = self.open_trees.lock().unwrap();
             self.catalog
                 .write()
                 .unwrap()
                 .replay_record(&ManifestRec::DeleteTree { seq, id });
-            open.remove(&id);
-        }
+            open.remove(&id)
+                .map(|t| t.tree.take_held_pages())
+                .unwrap_or_default()
+        };
         drop(manifest);
 
         // With the gate drained, the durable metadata holds the last committed
@@ -576,7 +596,11 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             tree_meta.meta_a,
             tree_meta.meta_b,
         ) {
-            let node_pages = collect_tree_pages(self.node_storage.as_ref(), meta.root_node_id)?;
+            let mut node_pages: HashSet<u64> =
+                collect_tree_pages(self.node_storage.as_ref(), meta.root_node_id)?
+                    .into_iter()
+                    .collect();
+            node_pages.extend(held);
             let retire_epoch = self.epoch_mgr.advance();
             self.epoch_mgr
                 .add_reclaim_candidates(retire_epoch, node_pages);
@@ -764,21 +788,38 @@ where
         let mut reader = ManifestReader::open(&manifest_path)?;
         let (mut catalog, last_seq) = replay_manifest(&mut reader)?;
 
-        // Reconcile catalog with metadata pages (source of truth after crash).
+        // Reconcile catalog with metadata pages (source of truth after crash),
+        // and make both slots of each tree hold its newest valid record. One
+        // slot may be bad (a torn write, or damage); a tree holds the pages
+        // its commits replaced until neither slot can point at them, so the
+        // other slot's record names an intact tree. Equal slots then let the
+        // freelist rebuild walk one root per tree, and give every tree the
+        // same starting point as a fresh session assumes (see `MetaWrites`).
+        let mut wrote_slots = false;
         for (id, meta) in &mut catalog.metas {
-            match MetadataManager::read_active_meta(storage.as_ref(), meta.meta_a, meta.meta_b) {
-                Ok(page) => {
-                    meta.root_id = page.root_node_id;
-                    meta.height = page.height;
+            match MetadataManager::equalize_slots(storage.as_ref(), meta.meta_a, meta.meta_b) {
+                Ok(eq) => {
+                    if let Some(e) = eq.repaired {
+                        eprintln!(
+                            "warning: tree {}: one metadata slot unreadable ({e}); opened from the other and repaired it",
+                            meta.name
+                        );
+                    }
+                    meta.root_id = eq.meta.root_node_id;
+                    meta.height = eq.meta.height;
+                    wrote_slots |= eq.written;
                 }
                 Err(e) => {
                     eprintln!(
-                        "warning: tree {}: unreadable metadata ({e}); its pages are treated as free",
+                        "warning: tree {}: both metadata slots unreadable ({e}); its pages are treated as free",
                         meta.name
                     );
                     unreadable_meta.insert(*id);
                 }
             }
+        }
+        if wrote_slots {
+            storage.flush()?;
         }
 
         let manifest = ManifestWriter::open(&manifest_path, last_seq)?;

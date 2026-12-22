@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -220,10 +220,12 @@ where
     committed: AtomicU128,
     /// Branching factor / order — constant for the life of the tree.
     order: u64,
-    /// Orders the metadata writes of this tree's commits. The CAS orders
+    /// Orders the metadata writes of this tree's commits, and holds the pages
+    /// they replaced until neither slot can need them. The CAS orders
     /// publication, but commits make themselves durable concurrently, so an
     /// older commit can reach its metadata write after a newer one. Held only
-    /// for that write (one page into the page cache), never across an fsync.
+    /// for that write (one page into the page cache) or for bookkeeping, never
+    /// across an fsync.
     meta_writes: std::sync::Mutex<MetaWrites>,
     /// Called with the new `txn_id` right after a successful CAS, before the
     /// commit is made durable; lets tests stall a commit there.
@@ -231,11 +233,90 @@ where
     after_publish_hook: std::sync::Mutex<Option<AfterPublishHook>>,
 }
 
-/// The last metadata write of a tree: its `txn_id` and the slot it went to.
-#[derive(Debug, Clone, Copy)]
+/// A tree's metadata writes, and the pages its commits replaced.
+///
+/// Either slot must stay usable: if one fails its CRC, open falls back to the
+/// other. So a replaced page stays allocated until no record that may be in a
+/// slot after a crash still points at it. Writes are numbered; if every write
+/// up to `durable` is on disk, the slots hold write `durable - 1` or a later
+/// one. A page replaced by commit `c` belongs to records older than `c`, so it
+/// can be freed once write `durable - 1` has a `txn_id` of at least `c`: one
+/// durable write later than a single slot would need.
+#[derive(Debug)]
 struct MetaWrites {
+    /// `txn_id` of the last write.
     txn_id: u64,
+    /// Slot of the last write; the next one goes to the other.
     slot: u64,
+    /// Number of the last write. Writes 0 and 1 are the two slots as found on
+    /// open, both holding the tree's committed record (open makes them equal).
+    seq: u64,
+    /// Every write up to this number is durable.
+    durable: u64,
+    /// `(number, txn_id)` of each write from `durable - 1` on, oldest first.
+    recent: VecDeque<(u64, u64)>,
+    /// Pages replaced by a commit, with its `txn_id`, not yet freeable.
+    held: Vec<(u64, Vec<NodeId>)>,
+}
+
+impl MetaWrites {
+    fn new(txn_id: u64, slot: u64) -> Self {
+        Self {
+            txn_id,
+            slot,
+            seq: 1,
+            durable: 1,
+            recent: VecDeque::from([(0, txn_id), (1, txn_id)]),
+            held: Vec::new(),
+        }
+    }
+
+    /// Records a write of `txn_id` to `slot`; returns its number.
+    fn record_write(&mut self, txn_id: u64, slot: u64) -> u64 {
+        self.seq += 1;
+        self.txn_id = txn_id;
+        self.slot = slot;
+        self.recent.push_back((self.seq, txn_id));
+        self.seq
+    }
+
+    /// Notes that every write up to `seq` is durable.
+    fn mark_durable(&mut self, seq: u64) {
+        if seq <= self.durable {
+            return;
+        }
+        self.durable = seq;
+        while self.recent.front().is_some_and(|&(n, _)| n + 1 < seq) {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Pages replaced by commits up to this `txn_id` may be freed: no record
+    /// that may be in a slot uses them.
+    fn release_bound(&self) -> u64 {
+        let (n, txn_id) = self.recent.front().copied().unwrap_or((0, 0));
+        debug_assert_eq!(n + 1, self.durable, "write history out of step");
+        txn_id
+    }
+
+    /// Adds `pages`, replaced by commit `txn_id`, and takes out every held
+    /// page that may now be freed.
+    fn hold_and_release(&mut self, txn_id: u64, pages: Vec<NodeId>) -> Vec<NodeId> {
+        if !pages.is_empty() {
+            self.held.push((txn_id, pages));
+        }
+        let bound = self.release_bound();
+        let mut ready = Vec::new();
+        self.held.retain_mut(|(c, p)| {
+            if *c <= bound {
+                ready.append(p);
+                false
+            } else {
+                true
+            }
+        });
+        ready
+    }
 }
 
 /// See `BPlusTree::after_publish_hook`.
@@ -528,6 +609,21 @@ where
         &self.inner.epoch_mgr
     }
 
+    /// See [`BPlusTree::hold_replaced_pages`].
+    pub fn hold_replaced_pages(&self, txn_id: u64, pages: Vec<NodeId>) -> Vec<NodeId> {
+        self.inner.hold_replaced_pages(txn_id, pages)
+    }
+
+    /// See [`BPlusTree::mirror_metadata`].
+    pub fn mirror_metadata(&self) -> Result<Vec<NodeId>, CommitError> {
+        self.inner.mirror_metadata()
+    }
+
+    /// See [`BPlusTree::take_held_pages`].
+    pub fn take_held_pages(&self) -> Vec<NodeId> {
+        self.inner.take_held_pages()
+    }
+
     /// Runs a reclamation pass, freeing any deferred pages that are safe to
     /// reclaim (no reader is pinned at or before their epoch).
     pub fn reclaim_deferred(&self) -> Result<(), TreeError> {
@@ -579,10 +675,7 @@ where
             min_leaf_keys: (order_us - 1).div_ceil(2),
             committed: AtomicU128::new(word),
             order,
-            meta_writes: std::sync::Mutex::new(MetaWrites {
-                txn_id: meta.txn_id,
-                slot: active_slot,
-            }),
+            meta_writes: std::sync::Mutex::new(MetaWrites::new(meta.txn_id, active_slot)),
             #[cfg(any(test, feature = "testing"))]
             after_publish_hook: std::sync::Mutex::new(None),
         }
@@ -1583,12 +1676,14 @@ where
                 self.storage
                     .flush()
                     .map_err(|e| CommitError::NotDurable(format!("flushing node pages: {e}")))?;
-                self.write_metadata_if_newest(&metadata)?;
+                let write = self.write_metadata_if_newest(&metadata)?;
                 // Makes this commit's record durable, or a newer one that replaced it: that
                 // record reached the page cache before this flush started.
                 self.storage
                     .flush()
                     .map_err(|e| CommitError::NotDurable(format!("flushing metadata: {e}")))?;
+                // So is every earlier write.
+                self.meta_writes.lock().unwrap().mark_durable(write);
                 // The new root is durable. Advance the epoch, so the caller can
                 // retire the replaced pages at an epoch newer than any reader of the
                 // old root; the caller then runs the reclaim pass
@@ -1701,23 +1796,75 @@ where
     /// The slot alternates per write, not by `txn_id` parity: skipped commits
     /// would otherwise let two writes in a row land in one slot, and a torn
     /// write could then destroy the last good record.
-    fn write_metadata_if_newest(&self, metadata: &Metadata) -> Result<(), CommitError> {
+    ///
+    /// Returns the number of the write that holds this record or a newer one;
+    /// it is in the page cache, so the caller's next flush makes it durable.
+    fn write_metadata_if_newest(&self, metadata: &Metadata) -> Result<u64, CommitError> {
         let mut last = self.meta_writes.lock().unwrap();
         if metadata.txn_id <= last.txn_id {
-            return Ok(());
+            return Ok(last.seq);
         }
-        let slot = if last.slot == self.meta_a {
+        let slot = self.other_slot(last.slot);
+        MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, metadata)
+            .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
+        Ok(last.record_write(metadata.txn_id, slot))
+    }
+
+    fn other_slot(&self, slot: u64) -> u64 {
+        if slot == self.meta_a {
             self.meta_b
         } else {
             self.meta_a
-        };
-        MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, metadata)
-            .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
-        *last = MetaWrites {
-            txn_id: metadata.txn_id,
-            slot,
-        };
-        Ok(())
+        }
+    }
+
+    /// Takes `pages`, replaced by commit `txn_id` (whose `try_commit` has
+    /// returned), and returns every held page that may now be retired to the
+    /// epoch manager: no metadata record that may be in a slot after a crash
+    /// points at it. The rest stay held until a later write.
+    pub fn hold_replaced_pages(&self, txn_id: u64, pages: Vec<NodeId>) -> Vec<NodeId> {
+        self.meta_writes
+            .lock()
+            .unwrap()
+            .hold_and_release(txn_id, pages)
+    }
+
+    /// At shutdown, with no write in flight: if this session wrote metadata,
+    /// copies the committed record into the other slot, so both slots hold
+    /// it; the caller must flush. Returns every held page, since neither slot
+    /// needs them once that write is durable.
+    pub fn mirror_metadata(&self) -> Result<Vec<NodeId>, CommitError> {
+        let mut last = self.meta_writes.lock().unwrap();
+        if last.seq > 1 {
+            let snap = self.snapshot();
+            if snap.txn_id() != last.txn_id {
+                return Err(CommitError::NotDurable(format!(
+                    "committed txn {} has no metadata record (last written: {})",
+                    snap.txn_id(),
+                    last.txn_id
+                )));
+            }
+            let metadata = Metadata {
+                root_node_id: snap.root_node_id(),
+                id: self.id,
+                txn_id: snap.txn_id(),
+                height: snap.height(),
+                order: self.order,
+                size: 0,
+                checksum: 0,
+            };
+            let slot = self.other_slot(last.slot);
+            MetadataManager::commit_metadata_with_object(&*self.page_storage, slot, &metadata)
+                .map_err(|e| CommitError::NotDurable(format!("writing metadata: {e}")))?;
+            last.record_write(metadata.txn_id, slot);
+        }
+        Ok(last.held.drain(..).flat_map(|(_, p)| p).collect())
+    }
+
+    /// Takes every held page; for dropping the tree, with no write in flight.
+    pub fn take_held_pages(&self) -> Vec<NodeId> {
+        let mut last = self.meta_writes.lock().unwrap();
+        last.held.drain(..).flat_map(|(_, p)| p).collect()
     }
 
     /// Installs a hook called with each new `txn_id` right after its CAS,

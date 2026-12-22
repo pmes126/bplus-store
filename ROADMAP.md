@@ -12,15 +12,14 @@ bit only in databases that use it.
 - **Merge declines for oversized variable-length entries.** Two underfull nodes
   whose combined bytes exceed a page are left underfull (`handle_underflow`).
   Correct, but adds space amplification under delete-heavy workloads.
-- **Corrupt metadata is not recovered, by design.** If either A/B slot of a
-  tree fails its CRC, `open_tree` fails and `drop_tree` refuses with
-  `DatabaseError::Corruption`; other trees are unaffected. A freelist rebuild
-  (after a crash) does not walk the tree, so its node pages become free and the
-  tree is lost. One torn metadata write during a power loss is enough. Falling
-  back to the other slot was considered and rejected: it is safe for a torn
-  write, but node pages carry no tree id or `txn_id`, so open cannot tell a
-  torn write from a slot that went bad after its record was durable, whose
-  other slot may point at pages since reused, by this or another tree.
+- **A tree with both metadata slots damaged is lost.** `open_tree` fails and
+  `drop_tree` refuses with `DatabaseError::Corruption`; other trees are
+  unaffected. A freelist rebuild cannot walk the tree (its root is unknown), so
+  its node pages become free. One bad slot is recovered from the other.
+- **Writing with 1.0.x drops the slot protection.** 1.0.x frees pages as soon
+  as the newest record is durable, so after it writes, the older slot may name
+  reused pages until a later version opens the database and makes the slots
+  equal.
 - **At most 262,144 reader pins alive at once.** Each live guard (an open
   `RangeIter`, or an operation in progress) holds a reader slot; the slot array
   grows to 4,096 chunks of 64, and a pin beyond that panics. The array never

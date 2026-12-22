@@ -10,6 +10,17 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+### Changed
+- **A tree survives one damaged metadata slot.** If a slot fails its CRC (a
+  torn write, or damage later), the tree opens from the other slot instead of
+  being refused. To keep that safe, a tree holds the pages its last commits
+  replaced until neither slot can point at them: one durable metadata write
+  longer than before, about one commit's replaced pages per tree. Open makes
+  both slots of every tree equal (repairing a bad one), and a clean close does
+  the same, so the held pages are freed. A tree is lost only if both slots are
+  damaged. No format change; a database written by 1.0.x is protected from its
+  first open by this version.
+
 ## [1.0.3] - 2026-12-22
 Pages and manifest records damaged on disk are reported as corruption. The API
 and the on-disk format are unchanged.

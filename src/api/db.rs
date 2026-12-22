@@ -254,6 +254,12 @@ impl Db {
         self.database.inject_manifest_failure();
     }
 
+    /// Returns the metadata slot pages of tree `name`; for testing only.
+    #[cfg(test)]
+    pub(crate) fn meta_pages(&self, name: &str) -> (u64, u64) {
+        self.database.meta_pages(name)
+    }
+
     /// Drops the handle the way a crash would: the freelist snapshot is never
     /// written, even when the last handle goes. Committed data is already
     /// durable. The database (and its lock) is released once every [`Tree`]
