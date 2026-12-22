@@ -269,13 +269,7 @@ impl LeafPage {
         let keys_end_old = self.keys_end();
         let keys_end_new = (keys_end_old as isize + delta_k) as usize;
         let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        let values_hi_new = self
-            .values_hi_usize()
-            .checked_sub(val_bytes.len())
-            .ok_or(PageError::PageFull {})?;
-        if slots_end_new > values_hi_new {
-            return Err(PageError::PageFull {});
-        }
+        self.make_room(slots_end_new, val_bytes.len())?;
 
         // Move slot dir by Δk to stay flush
         self.move_slot_dir(delta_k)?;
@@ -319,8 +313,7 @@ impl LeafPage {
 
         let idx = match self.find_slot(key_enc, &mut scratch) {
             Ok(idx) => {
-                let (val_off, val_len) = self.alloc_value_tail(val_bytes)?; // respects slot region
-                self.overwrite_slot_at(idx, val_off, val_len)?;
+                self.overwrite_value_at(idx, val_bytes)?;
                 return Ok(());
             }
             Err(_idx) => _idx, // not found, use insertion point
@@ -347,13 +340,7 @@ impl LeafPage {
         let keys_end_old = self.keys_end();
         let keys_end_new = (keys_end_old as isize + delta_k) as usize;
         let slots_end_new = keys_end_new + self.key_count() as usize * SLOT_SIZE;
-        let values_hi_new = self
-            .values_hi_usize()
-            .checked_sub(0) // no value change
-            .ok_or(PageError::PageFull {})?;
-        if slots_end_new > values_hi_new {
-            return Err(PageError::PageFull {});
-        }
+        self.make_room(slots_end_new, 0)?;
 
         // Move slot dir by Δk to stay flush
         self.move_slot_dir(delta_k)?;
@@ -401,9 +388,7 @@ impl LeafPage {
         let keys_end_old = self.keys_end();
         let keys_end_new = (keys_end_old as isize + delta_k) as usize;
         let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        if slots_end_new > self.values_hi_usize() {
-            return Err(PageError::PageFull {});
-        }
+        self.make_room(slots_end_new, 0)?;
 
         // Move slot dir by Δk to stay flush
         self.move_slot_dir(delta_k)?;
@@ -481,10 +466,57 @@ impl LeafPage {
         Ok(key)
     }
 
-    /// overwrite value at index `idx` with new value bytes (doesn't move old bytes).
+    /// Overwrites the value at index `idx`.
+    ///
+    /// A value no larger than the old one is written in place. A larger one is
+    /// appended to the arena; if it does not fit, the page is compacted with
+    /// the old value left out, so its bytes are reclaimed. `PageFull` means the
+    /// live entries with the new value do not fit; the page is then unchanged.
     pub fn overwrite_value_at(&mut self, idx: usize, val_bytes: &[u8]) -> Result<(), PageError> {
-        let (val_off, val_len) = self.alloc_value_tail(val_bytes)?; // respects slot region
+        if idx >= self.key_count() as usize {
+            return Err(PageError::IndexOutOfBounds {});
+        }
+        let old = self.read_slot(idx)?;
+        if val_bytes.len() <= old.val_len as usize {
+            let off = old.val_off as usize;
+            self.buf[off..off + val_bytes.len()].copy_from_slice(val_bytes);
+            return self.overwrite_slot_at(idx, old.val_off, val_bytes.len() as u16);
+        }
+        if self.values_hi_usize().saturating_sub(val_bytes.len()) < self.slots_end() {
+            // Drop the old value from the arena, then compact.
+            let old_bytes =
+                self.buf[old.val_off as usize..(old.val_off + old.val_len) as usize].to_vec();
+            self.overwrite_slot_at(idx, old.val_off, 0)?;
+            self.compact_values()?;
+            if self.values_hi_usize().saturating_sub(val_bytes.len()) < self.slots_end() {
+                // Restore the old value; it fit before compaction, so it fits now.
+                let (off, len) = self.alloc_value_tail(&old_bytes)?;
+                self.overwrite_slot_at(idx, off, len)?;
+                return Err(PageError::PageFull {});
+            }
+        }
+        let (val_off, val_len) = self.alloc_value_tail(val_bytes)?;
         self.overwrite_slot_at(idx, val_off, val_len)
+    }
+
+    /// Ensures `val_len` bytes fit between `slots_end` and the value arena,
+    /// compacting the arena (reclaiming bytes of overwritten or removed values)
+    /// if that is what it takes. `PageFull` if the live data cannot fit.
+    fn make_room(&mut self, slots_end: usize, val_len: usize) -> Result<(), PageError> {
+        let fits = |p: &Self| {
+            p.values_hi_usize()
+                .checked_sub(val_len)
+                .is_some_and(|hi| hi >= slots_end)
+        };
+        if fits(self) {
+            return Ok(());
+        }
+        self.compact_values()?;
+        if fits(self) {
+            Ok(())
+        } else {
+            Err(PageError::PageFull {})
+        }
     }
 
     /// Append a key, value  pair, can be used during bulk loading.
@@ -504,13 +536,7 @@ impl LeafPage {
         // capacity check: keys grow by delta_k; slots grow by 1; values by val.len()
         let keys_end_new = (self.keys_end() as isize + delta_k) as usize;
         let slots_end_new = keys_end_new + (self.key_count() as usize + 1) * SLOT_SIZE;
-        let values_hi_new = self
-            .values_hi_usize()
-            .checked_sub(val.len())
-            .ok_or(PageError::PageFull {})?;
-        if slots_end_new > values_hi_new {
-            return Err(PageError::PageFull {});
-        }
+        self.make_room(slots_end_new, val.len())?;
 
         // move slot dir by delta_k (kept flush)
         self.move_slot_dir(delta_k)?;
@@ -812,7 +838,7 @@ impl LeafPage {
         }
 
         // 5) Copy values referenced by moved slots into the right page's value arena,
-        //    and write its slot dir in-order. Left page keeps old bytes as garbage.
+        //    and write its slot dir in-order. Step 6 reclaims them on the left.
         for (i, slot) in moved_slots.iter().enumerate() {
             let off = slot.val_off as usize;
             let len = slot.val_len as usize;
@@ -827,7 +853,10 @@ impl LeafPage {
             )?;
         }
 
-        // 8) Separator = first key of right page (encoded key bytes)
+        // 6) Reclaim the moved values' bytes, now garbage in the left arena.
+        self.compact_values()?;
+
+        // 7) Separator = first key of right page (encoded key bytes)
         let mut scratch = ScratchBuf::new();
         let sep = self
             .key_fmt()
@@ -1133,6 +1162,69 @@ mod tests {
             } else {
                 assert_eq!(ve, values[i]);
             }
+        }
+    }
+
+    /// Bytes of the value arena not referenced by any slot.
+    fn garbage(page: &LeafPage) -> usize {
+        let live: usize = (0..page.key_count() as usize)
+            .map(|i| page.read_value_at(i).unwrap().len())
+            .sum();
+        BUFFER_SIZE - page.values_hi_usize() - live
+    }
+
+    #[test]
+    fn overwrite_reclaims_old_value_bytes() {
+        let mut page = make_page();
+        page.insert_encoded(b"k", &[0u8; 1500]).unwrap();
+        // Two values this size never fit side by side, so each overwrite
+        // must reuse the old value's space.
+        for i in 1..=50u8 {
+            page.overwrite_value_at(0, &[i; 2000]).unwrap();
+            page.overwrite_value_at(0, &[i; 1999]).unwrap(); // in place
+            assert_eq!(page.read_value_at(0).unwrap(), &[i; 1999][..]);
+        }
+    }
+
+    #[test]
+    fn overwrite_that_cannot_fit_keeps_old_value() {
+        let mut page = make_page();
+        page.insert_encoded(b"a", &[1u8; 1800]).unwrap();
+        page.insert_encoded(b"b", &[2u8; 1800]).unwrap();
+        let err = page.overwrite_value_at(0, &[3u8; 2400]).unwrap_err();
+        assert!(matches!(err, PageError::PageFull {}));
+        assert_eq!(page.read_value_at(0).unwrap(), &[1u8; 1800][..]);
+        assert_eq!(page.read_value_at(1).unwrap(), &[2u8; 1800][..]);
+    }
+
+    #[test]
+    fn insert_compacts_instead_of_failing() {
+        let mut page = make_page();
+        page.insert_encoded(b"a", &[1u8; 1000]).unwrap();
+        // Grow "a" repeatedly: each step leaves the previous value as garbage.
+        for len in [1100, 1200] {
+            page.overwrite_value_at(0, &vec![1u8; len]).unwrap();
+        }
+        assert!(garbage(&page) > 0);
+        // Arena: 1000 + 1100 garbage, 1200 live. Live data (1200 + 2000)
+        // fits; the garbage must not cause PageFull.
+        page.insert_encoded(b"b", &[2u8; 2000]).unwrap();
+        assert_eq!(page.read_value_at(1).unwrap(), &[2u8; 2000][..]);
+    }
+
+    #[test]
+    fn split_leaves_no_garbage_on_the_left() {
+        let mut page = make_page();
+        for i in 0..8u8 {
+            page.insert_encoded(&[b'k', i], &[i; 300]).unwrap();
+        }
+        let mut right = make_page();
+        page.split_off_into(4, &mut right).unwrap();
+        assert_eq!(garbage(&page), 0);
+        assert_eq!(garbage(&right), 0);
+        for i in 0..4usize {
+            assert_eq!(page.read_value_at(i).unwrap(), &[i as u8; 300][..]);
+            assert_eq!(right.read_value_at(i).unwrap(), &[i as u8 + 4; 300][..]);
         }
     }
 }

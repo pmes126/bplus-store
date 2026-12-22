@@ -586,6 +586,262 @@ fn create_tree_rejects_orders_below_min_order() {
 }
 
 // ---------------------------------------------------------------------------
+// Overwrites (a leaf reclaims the bytes of replaced values)
+// ---------------------------------------------------------------------------
+
+/// Puts `rounds` values of `val_len` bytes to one key, checking each read.
+fn overwrite_one_key(val_len: usize, rounds: usize) {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Vec<u8>>("t", 64).unwrap();
+    for i in 0..rounds {
+        let v = vec![(i % 251) as u8; val_len];
+        t.put(&7, &v).unwrap();
+        assert_eq!(t.get(&7).unwrap(), Some(v), "after put #{}", i + 1);
+    }
+    assert_eq!(t.len().unwrap(), 1);
+}
+
+#[test]
+fn overwrite_one_key_with_large_values_many_times() {
+    // Used to panic on the 5th put: the arena never reclaimed old values,
+    // and the lone key's leaf was split into an empty leaf.
+    overwrite_one_key(1500, 200);
+}
+
+#[test]
+fn overwrite_one_key_with_small_values_many_times() {
+    // Used to panic after ~1,500 puts.
+    overwrite_one_key(8, 5000);
+}
+
+#[test]
+fn overwrite_many_keys_with_growing_and_shrinking_values() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Vec<u8>>("t", 64).unwrap();
+    let sizes = [1usize, 600, 40, 1500, 0, 300];
+    let n = 300u64;
+    for round in 0..sizes.len() * 3 {
+        for key in 0..n {
+            let len = sizes[(round + key as usize) % sizes.len()];
+            t.put(&key, &vec![(round % 251) as u8; len]).unwrap();
+        }
+        for key in 0..n {
+            let len = sizes[(round + key as usize) % sizes.len()];
+            assert_eq!(
+                t.get(&key).unwrap(),
+                Some(vec![(round % 251) as u8; len]),
+                "round {round}, key {key}"
+            );
+        }
+    }
+    let keys: Vec<u64> = t.range_from(&0).unwrap().map(|e| e.unwrap().0).collect();
+    assert_eq!(keys, (0..n).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------------------
+// Deletes with long keys (pages fill by bytes before reaching the order)
+// ---------------------------------------------------------------------------
+
+/// Inserts `n` keys of `key_len` bytes, deletes them in `order`, and every
+/// `check_every` deletes compares a full scan with a reference set, which
+/// catches lost and misordered keys alike.
+fn delete_all_and_check(key_len: usize, n: u32, order: &[u32], check_every: usize) {
+    use std::collections::BTreeSet;
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+    let key = |i: u32| {
+        let mut k = format!("{i:08}").into_bytes();
+        k.resize(key_len, b'x');
+        k
+    };
+    let mut model = BTreeSet::new();
+    for i in 0..n {
+        t.put(&key(i), &vec![1u8; 8]).unwrap();
+        model.insert(key(i));
+    }
+    for (step, &i) in order.iter().enumerate() {
+        assert!(
+            t.delete(&key(i)).unwrap(),
+            "key_len {key_len}: delete #{step} of key {i}"
+        );
+        model.remove(&key(i));
+        if step % check_every == 0 || step + 1 == order.len() {
+            let scan: Vec<Vec<u8>> = t
+                .range_from(&Vec::new())
+                .unwrap()
+                .map(|e| e.unwrap().0)
+                .collect();
+            assert!(
+                scan.iter().eq(model.iter()),
+                "key_len {key_len}: tree differs from model after {} deletes",
+                step + 1
+            );
+        }
+    }
+    assert_eq!(t.len().unwrap(), 0);
+}
+
+#[test]
+fn delete_long_keys_scattered() {
+    // Used to fail with "Index out of bounds" (64- and 100-byte keys: the
+    // internal merge put the separator at the wrong index) or PageFull
+    // (200- and 400-byte keys: the merge size check left out the separator).
+    let n = 4000u32;
+    let order: Vec<u32> = (0..n)
+        .map(|s| (s as u64 * 7919 % n as u64) as u32)
+        .collect();
+    for key_len in [16, 64, 100, 200, 400, 1000] {
+        delete_all_and_check(key_len, n, &order, 100);
+    }
+}
+
+#[test]
+fn delete_long_keys_ascending_and_descending() {
+    let n = 3000u32;
+    let asc: Vec<u32> = (0..n).collect();
+    let desc: Vec<u32> = (0..n).rev().collect();
+    for key_len in [64, 200, 1000] {
+        delete_all_and_check(key_len, n, &asc, 150);
+        delete_all_and_check(key_len, n, &desc, 150);
+    }
+}
+
+#[test]
+fn interleaved_puts_and_deletes_with_long_keys_match_model() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use std::collections::BTreeMap;
+    for key_len in [8usize, 64, 300] {
+        let mut rng = StdRng::seed_from_u64(key_len as u64);
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let mut model = BTreeMap::new();
+        for step in 0..6000 {
+            let mut k = format!("{:06}", rng.gen_range(0..1500)).into_bytes();
+            k.resize(key_len, b'x');
+            if rng.gen_bool(0.55) {
+                let v = vec![step as u8; rng.gen_range(0..200)];
+                t.put(&k, &v).unwrap();
+                model.insert(k, v);
+            } else {
+                assert_eq!(t.delete(&k).unwrap(), model.remove(&k).is_some());
+            }
+        }
+        let scan: Vec<(Vec<u8>, Vec<u8>)> = t
+            .range_from(&Vec::new())
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert!(
+            scan.iter().eq(model
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+                .iter()),
+            "key_len {key_len}"
+        );
+    }
+}
+
+/// Keys of very different lengths side by side: borrows and merges then
+/// replace parent separators with longer or shorter ones. Fill, then random
+/// puts and deletes, then delete everything, comparing a full scan with a
+/// reference map along the way.
+#[test]
+fn mixed_key_lengths_match_model() {
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use std::collections::BTreeMap;
+
+    const LENS: [usize; 8] = [8, 9, 16, 64, 200, 600, 1000, 1300];
+    for seed in 0..4u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let n = 1500usize;
+        // Each id keeps one key; its length is fixed per id.
+        let keys: Vec<Vec<u8>> = (0..n)
+            .map(|id| {
+                let mut k = format!("{id:06}").into_bytes();
+                k.resize(*LENS.choose(&mut rng).unwrap(), b'x');
+                k
+            })
+            .collect();
+
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let mut model = BTreeMap::new();
+        let check = |model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str| {
+            let scan: Vec<(Vec<u8>, Vec<u8>)> = t
+                .range_from(&Vec::new())
+                .unwrap()
+                .map(|e| e.unwrap())
+                .collect();
+            assert!(
+                scan.len() == model.len()
+                    && scan
+                        .iter()
+                        .zip(model)
+                        .all(|(a, b)| a.0 == *b.0 && a.1 == *b.1),
+                "seed {seed}: tree differs from model {what}"
+            );
+        };
+
+        // 1. Fill in random order.
+        let mut ids: Vec<usize> = (0..n).collect();
+        ids.shuffle(&mut rng);
+        for &id in &ids {
+            let v = vec![id as u8; rng.gen_range(0..40)];
+            t.put(&keys[id], &v).unwrap();
+            model.insert(keys[id].clone(), v);
+        }
+        check(&model, "after fill");
+
+        // 2. Random puts and deletes.
+        for step in 0..4000 {
+            let id = rng.gen_range(0..n);
+            if rng.gen_bool(0.4) {
+                let v = vec![step as u8; rng.gen_range(0..40)];
+                t.put(&keys[id], &v).unwrap();
+                model.insert(keys[id].clone(), v);
+            } else {
+                let deleted = t
+                    .delete(&keys[id])
+                    .unwrap_or_else(|e| panic!("seed {seed}: delete at step {step}: {e:?}"));
+                assert_eq!(
+                    deleted,
+                    model.remove(&keys[id]).is_some(),
+                    "seed {seed}, step {step}"
+                );
+            }
+            if step % 250 == 0 {
+                check(&model, &format!("at step {step}"));
+            }
+        }
+        check(&model, "after random ops");
+
+        // 3. Delete everything left, in random order.
+        let mut left: Vec<Vec<u8>> = model.keys().cloned().collect();
+        left.shuffle(&mut rng);
+        for (i, k) in left.iter().enumerate() {
+            assert!(
+                t.delete(k)
+                    .unwrap_or_else(|e| panic!("seed {seed}: final delete #{i}: {e:?}")),
+                "seed {seed}: final delete #{i} found nothing"
+            );
+            model.remove(k);
+            if i % 100 == 0 {
+                check(&model, &format!("after final delete #{i}"));
+            }
+        }
+        check(&model, "at the end");
+        assert_eq!(t.len().unwrap(), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
 
@@ -1442,7 +1698,7 @@ fn writes_after_unclean_shutdown_do_not_overwrite_live_pages() {
             );
         }
         let all: Vec<_> = tree
-            .range(&0, &u64::MAX)
+            .range_from(&0)
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();

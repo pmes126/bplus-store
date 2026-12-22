@@ -295,6 +295,28 @@ impl NodeView {
         self.used_bytes() + other.used_bytes() <= buffer_cap
     }
 
+    /// Splits a full internal node around a new separator (see
+    /// [`InternalPage::split_with_separator`]): returns the left half, the
+    /// right half and the key promoted between them. `self` is unchanged.
+    pub fn split_internal_with_separator(
+        &self,
+        pos: usize,
+        key: &[u8],
+        right_child: u64,
+    ) -> Result<(NodeView, NodeView, Vec<u8>), NodeViewError> {
+        match self {
+            NodeView::Internal { page, .. } => {
+                let (left, right, promoted) = page.split_with_separator(pos, key, right_child)?;
+                let half = |page| NodeView::Internal {
+                    page,
+                    page_id: None,
+                };
+                Ok((half(left), half(right), promoted))
+            }
+            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+        }
+    }
+
     /// Splits the node at `idx`, returning the new right half.
     pub fn split_off(&mut self, idx: usize) -> Result<NodeView, NodeViewError> {
         match self {
@@ -401,7 +423,7 @@ impl NodeView {
     }
 
     /// Merges `other` into `self`. Both nodes must be the same kind.
-    pub fn merge_into(&mut self, other: &mut NodeView) -> Result<(), NodeViewError> {
+    pub fn merge_into(&mut self, other: &NodeView) -> Result<(), NodeViewError> {
         match (self, other) {
             (
                 NodeView::Internal {
@@ -498,7 +520,7 @@ mod tests {
         leaf2.insert(b"key4", Some(b"value4"), None)?;
 
         // Merge leaf2 into leaf1
-        leaf1.merge_into(&mut leaf2)?;
+        leaf1.merge_into(&leaf2)?;
 
         // Verify that leaf1 now contains all key-value pairs
         assert_eq!(leaf1.entry_count(), 4);
@@ -519,7 +541,7 @@ mod tests {
         internal2.write_leftmost_child(3)?; // Leftmost child
         internal2.insert(b"key6", None, Some(3))?;
         internal2.insert(b"key8", None, Some(4))?;
-        internal1.merge_into(&mut internal2)?;
+        internal1.merge_into(&internal2)?;
         assert_eq!(internal1.entry_count(), 4);
         assert_eq!(internal1.key_at(0)?, b"key2");
         assert_eq!(internal1.child_ptr_at(0)?, 0); // Leftmost child

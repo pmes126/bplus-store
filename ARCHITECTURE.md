@@ -211,9 +211,13 @@ All pages are `PAGE_SIZE = 4096` bytes.
   checksum u32`.
 - Key block: `[u16 klen | key]...`, packed from the front.
 - Slot directory: one `(val_off u16, val_len u16)` per entry.
-- Value arena: grows down from the end. An update appends the new value and repoints the
-  slot; `compact_values()` reclaims dead bytes.
-- `insert_at`/`replace_at` return `PageFull` rather than let `slots_end` pass `values_hi`.
+- Value arena: grows down from the end. An update no larger than the old value is written
+  in place; a larger one is appended and the slot repointed, leaving the old bytes dead.
+  A split compacts the left page, which still holds the moved values.
+- Before returning `PageFull`, an insert or update runs `compact_values()` (an update
+  first drops its old value), so `PageFull` means the live entries do not fit, never
+  that dead bytes fill the arena. A failed update keeps the old value.
+- A leaf split needs at least 2 keys, so neither half is empty.
 
 ### Internal page
 
@@ -308,10 +312,14 @@ the order is reached.
 |-----------|----------|
 | `insert_at`/`replace_at` → `PageFull` | split leaf, retry from new root |
 | `keys_len() > max_keys` | split leaf, propagate |
-| `insert_separator_at` → `PageFull` | split internal node |
+| `insert_separator_at` → `PageFull` | split internal node around the new separator, by bytes (`split_with_separator`) |
 | borrow target full | skip borrow, try merge |
-| merge would not fit (`can_merge_physically`) | skip merge |
+| leaf merge would not fit (`can_merge_physically`) | skip merge |
+| internal merge (separator included) exceeds `max_keys` or a page | skip merge; built on a copy, so the parent is unchanged |
 | neither borrow nor merge possible | keep the node underfull |
+
+A merge removes the separator and the absorbed sibling's pointer from the parent in one
+step (`delete_separator`), then points the surviving child at the merged node.
 
 Two limits make every split possible, both derived from the page layout:
 
@@ -320,7 +328,10 @@ Two limits make every split possible, both derived from the page layout:
 - `MAX_KEY_LEN = (internal BUFFER_SIZE - 4 × 8) / 3 - 2 = 1348` bytes, so a full internal
   node holds at least three separators with their `u16` length prefixes and four child
   pointers: a split moves the middle one up and keeps one on each side. Pinned by a
-  compile-time assertion.
+  compile-time assertion. A split for a separator that does not fit picks the promoted
+  key by bytes, not count: with mixed key lengths a count split can leave one half too
+  full for the new key. The promoted key is the first whose end reaches half the total,
+  so each half holds at most half of a page plus one entry, which fits.
 - For the same reason the order must be at least 3 (`MIN_ORDER`): a node splits when it
   holds more than `order - 1` keys. `create_tree` rejects smaller orders.
 
