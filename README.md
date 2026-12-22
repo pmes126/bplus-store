@@ -36,7 +36,7 @@ crash-safe COW B+-trees with snapshot isolation. Differences:
 - COW page mutation over 4 KB slotted pages
 - Concurrent writers with CAS commits; batched write transactions; group commit (concurrent
   commits share one `fdatasync`)
-- Snapshot range iteration (cursor over a root-to-leaf stack; no sibling pointers)
+- Snapshot range iteration
 - Many named trees per database: create, open, rename, drop, list
 - Crash recovery: CRC-framed manifest, A/B metadata, allocator rebuild
 - Exclusive `flock` against multi-process access
@@ -50,12 +50,6 @@ crash-safe COW B+-trees with snapshot isolation. Differences:
 ```toml
 [dependencies]
 bplus_store = "1"
-```
-
-```bash
-cargo test --tests
-cargo run --example typed_api
-cargo bench
 ```
 
 ```rust
@@ -79,7 +73,8 @@ for entry in tree.range(&0, &100)? {
 // Optionally, drop the trees and call `db.close()?` to see shutdown errors.
 ```
 
-Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/bytes_api.rs`).
+Bytes-level use works the same with `Tree<Vec<u8>, Vec<u8>>` (see `examples/bytes_api.rs`;
+`cargo run --example typed_api` runs the typed one).
 
 **Async.** `Db`, `Tree`, `RangeIter`, and `WriteTxn` are `Send` (`Db` and `Tree` also `Sync`),
 so a scan can be held across `.await` in a task on a multi-thread runtime, which may resume
@@ -112,8 +107,9 @@ of another encoding returns `ApiError::IncompatibleKeyType`; the value type is n
 recorded or checked.
 
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (returns whether the key was present),
-`txn`, `range(start, end)` (half-open; empty if `end <= start`), `range_from(start)`, `len` (counts the leaves,
-O(n)), `is_empty`.
+`txn`, `range(start, end)` (half-open; empty if `end <= start`), `range_from(start)`, `len`
+(O(n), see *Gotchas*), `is_empty`. A scan that cannot read a page yields that error once,
+after the last entry it could read, and then ends.
 
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
 the tree's state at commit time; a `delete` of a key absent then does nothing. Commit
@@ -258,10 +254,8 @@ Layers, bottom to top: page → storage → bplustree → database → api.
 - **No sibling pointers**: under COW a copied leaf gets a new page ID, which would
   invalidate its neighbour's pointer. Range scans use a parent stack instead.
 - **Physical fullness**: large entries can fill a page before the tree order is reached, so
-  splits are driven by bytes. Entries are capped at 2036 bytes (`MAX_ENTRY_PAYLOAD`) so two
-  always fit in a leaf, and keys at 1348 bytes (`MAX_KEY_LEN`) so a full internal node
-  holds the three keys a split needs. Orders below 3 (`MIN_ORDER`) are rejected for the
-  same reason.
+  splits are driven by bytes. Key and entry sizes and the order are capped (see *Gotchas*)
+  so that every split is possible.
 
 ### When to use it
 
@@ -294,16 +288,14 @@ storage, LMDB or redb.
 ## Gotchas
 
 - Key codecs must preserve order, or range scans return wrong results.
-- Keys over 1348 bytes are rejected with `ApiError::KeyTooLarge`, and entries (key + value)
-  over 2036 bytes (`MAX_ENTRY_PAYLOAD`) with `ApiError::EntryTooLarge`. Near the key limit an
-  internal node holds only three keys, so the tree gets deep: keep keys short.
-- `create_tree` rejects orders below 3 with `ApiError::InvalidOrder`.
+- Keys over 1348 bytes (`MAX_KEY_LEN`) are rejected with `ApiError::KeyTooLarge`, entries
+  (key + value) over 2036 bytes (`MAX_ENTRY_PAYLOAD`) with `ApiError::EntryTooLarge`, and
+  orders below 3 with `ApiError::InvalidOrder`. Near the key limit an internal node holds
+  only three keys, so the tree gets deep: keep keys short.
 - The database stays open, and locked, while any handle is alive, including a `Tree`
   kept by a background thread after the `Db` is dropped.
 - `len()` is not stored: it walks the tree, reading every node once. Avoid calling it in
   a hot loop on a large tree; `is_empty()` is cheap.
-- Heavy contention on one tree can make a commit exhaust its retries
-  (`ApiError::TxnAborted`); retry it.
 - A `RangeIter` shows the tree as of its creation, not later writes. A `put` inside the
   loop is a separate commit, so read-modify-write based on iterator values can lose a
   concurrent update to the same key. Prefer staging changes in a `WriteTxn` and
@@ -313,16 +305,7 @@ storage, LMDB or redb.
 
 ## Roadmap
 
-Known limitations and later phases are in [ROADMAP.md](ROADMAP.md). Feature
-ideas not yet scheduled:
-
-- Prefix-compressed keys with restart points.
-- Bulk-load path (sorted input, leaves filled left to right, internal nodes built bottom-up).
-- Overflow pages for large values.
-- Fuzz testing of operation sequences against tree invariants.
-- Page size chosen when a database is created (the superblock records it, and open
-  already refuses a size other than 4096).
-- Deferred value compaction in leaves (today it runs on every delete).
+Known limitations and planned work are in [ROADMAP.md](ROADMAP.md).
 
 ---
 

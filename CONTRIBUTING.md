@@ -18,17 +18,17 @@ cargo test --tests
 cargo bench --no-run
 ```
 
-Also run the failpoint-driven tests, which CI does not:
-
-```bash
-cargo test --tests --features failpoints
-```
-
 ## Tests
 
 Tests live in `src/tests/`, one module per area (`api_db`, `concurrent_stress`,
 `epoch_tests`, `range_iter`, `tree_ops`, `txn_commit`, ...); run one with
 `cargo test <module>`. Test-only code is gated by `cfg(test)` or the `testing` feature.
+
+Failpoints (the `fail` crate) are live in every test build: the crate's
+dev-dependency on itself enables the `failpoints` feature. They are process-wide and
+tests run in parallel, so configure one inside a `fail::FailScenario` and scope it to a
+single tree: `tree::commit::try_commit_failure` fires only for the tree whose id is its
+argument (`return(<tree id>)`). See `commit_failpoint_fails_only_the_named_tree`.
 
 Concurrency regression tests are probabilistic. Before relying on one, check that it fails
 reliably without the fix: `concurrent_writers_never_walk_reclaimed_pages`, for example, is

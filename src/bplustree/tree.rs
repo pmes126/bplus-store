@@ -1222,8 +1222,37 @@ where
         Err(TreeError::Invariant("node underflow could not be resolved"))
     }
 
-    /// Attempts to borrow a key (and child pointer for internal nodes) from the left sibling.
+    /// Borrows a key (and child pointer for internal nodes) from the left
+    /// sibling, all or nothing: [`Self::borrow_from_left`] runs on copies of
+    /// `node` and the parent, written back only if the borrow succeeds. If a
+    /// page cannot take its new key (the parent's new separator can be much
+    /// longer than the old one), returns `false` with nothing changed, and the
+    /// caller tries a merge. Every size-changing step comes before any page is
+    /// written or retired, so a `PageFull` leaves no trace.
     fn try_borrow_from_left(
+        &self,
+        node: &mut NodeView,
+        parent_node: &mut NodeView,
+        idx: usize,
+        track: &mut impl TxnTracker,
+    ) -> Result<bool, TreeError> {
+        let mut node_copy = *node;
+        let mut parent_copy = *parent_node;
+        match self.borrow_from_left(&mut node_copy, &mut parent_copy, idx, track) {
+            Ok(true) => {
+                *node = node_copy;
+                *parent_node = parent_copy;
+                Ok(true)
+            }
+            Ok(false) | Err(TreeError::NodeView(NodeViewError::Page(PageError::PageFull {}))) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// See [`Self::try_borrow_from_left`]; changes `node` and `parent_node` in place.
+    fn borrow_from_left(
         &self,
         node: &mut NodeView,
         parent_node: &mut NodeView,
@@ -1298,8 +1327,37 @@ where
         Ok(true)
     }
 
-    /// Attempts to borrow a key (and child pointer for internal nodes) from the right sibling.
+    /// Borrows a key (and child pointer for internal nodes) from the right
+    /// sibling, all or nothing: [`Self::borrow_from_right`] runs on copies of
+    /// `node` and the parent, written back only if the borrow succeeds. If a
+    /// page cannot take its new key (the parent's new separator can be much
+    /// longer than the old one), returns `false` with nothing changed, and the
+    /// caller tries a merge. Every size-changing step comes before any page is
+    /// written or retired, so a `PageFull` leaves no trace.
     fn try_borrow_from_right(
+        &self,
+        node: &mut NodeView,
+        parent_node: &mut NodeView,
+        idx: usize,
+        track: &mut impl TxnTracker,
+    ) -> Result<bool, TreeError> {
+        let mut node_copy = *node;
+        let mut parent_copy = *parent_node;
+        match self.borrow_from_right(&mut node_copy, &mut parent_copy, idx, track) {
+            Ok(true) => {
+                *node = node_copy;
+                *parent_node = parent_copy;
+                Ok(true)
+            }
+            Ok(false) | Err(TreeError::NodeView(NodeViewError::Page(PageError::PageFull {}))) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// See [`Self::try_borrow_from_right`]; changes `node` and `parent_node` in place.
+    fn borrow_from_right(
         &self,
         node: &mut NodeView,
         parent_node: &mut NodeView,
@@ -1573,14 +1631,15 @@ where
         base_version: &BaseVersion,
         new_meta: StagedMetadata,
     ) -> Result<(), CommitError> {
-        #[cfg(any(test, feature = "testing"))]
-        {
-            let injected: Result<(), CommitError> = Ok(());
-            fail::fail_point!("tree::commit::try_commit_failure", |_| {
-                injected = Err(CommitError::Injected);
-                println!("Injected failure in try_commit");
-            });
-            injected?; // returns early if the failpoint was enabled
+        // Fails the commit before anything is published or written. The
+        // action's argument names the tree (`return(<tree id>)`): failpoints
+        // are process-wide, so this lets a test fail one tree's commits while
+        // tests on other trees run in parallel.
+        #[cfg(feature = "failpoints")]
+        if let Some(target) = fail::eval("tree::commit::try_commit_failure", |arg| arg) {
+            if target.as_deref() == Some(self.id.to_string().as_str()) {
+                return Err(CommitError::Injected);
+            }
         }
 
         // The base word captured at transaction start is the compare-exchange expected

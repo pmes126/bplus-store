@@ -342,33 +342,22 @@ impl LeafPage {
         let slots_end_new = keys_end_new + self.key_count() as usize * SLOT_SIZE;
         self.make_room(slots_end_new, 0)?;
 
-        // Move slot dir by Δk to stay flush
-        self.move_slot_dir(delta_k)?;
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
+        // Shift the keys after the replaced one and the slot directory by Δk in
+        // one move. Moving the slots first and the keys second, as before,
+        // overwrote the last keys whenever the new key was shorter (Δk < 0).
         let ks = self.keys_start();
         let old_len = self.key_block_len() as usize;
         let new_len = (old_len as isize + delta_k) as usize;
+        let tail_src_start = ks + range.end;
+        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
+        let slots_end = self.slots_end();
+        self.buf
+            .copy_within(tail_src_start..slots_end, tail_dst_start);
         self.set_key_block_len(new_len as u16);
 
-        // shift tail
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-
-        // write replacement bytes
+        // Write the new key into its (resized) place.
         let hole_start = ks + range.start;
-
         self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
-
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice
         Ok(())
     }
 
@@ -1162,6 +1151,26 @@ mod tests {
             } else {
                 assert_eq!(ve, values[i]);
             }
+        }
+    }
+
+    /// Replacing a key with a shorter one must not touch the keys after it
+    /// or their values (the slot directory used to move over them first).
+    #[test]
+    fn replace_key_with_shorter_keeps_the_rest() {
+        let mut page = make_page();
+        let keys: Vec<Vec<u8>> = vec![vec![b'a'; 50], vec![b'b'; 20], vec![b'c'; 20]];
+        for (i, k) in keys.iter().enumerate() {
+            page.insert_encoded(k, &[i as u8; 10]).unwrap();
+        }
+        page.replace_key_at(0, &[b'a'; 4]).unwrap();
+        let scratch = &mut ScratchBuf::new();
+        let (k0, v0) = page.get_kv_at(0, scratch).unwrap();
+        assert_eq!((k0, v0), (&[b'a'; 4][..], &[0u8; 10][..]));
+        for (i, key) in keys.iter().enumerate().skip(1) {
+            let (k, v) = page.get_kv_at(i, scratch).unwrap();
+            assert_eq!(k, &key[..]);
+            assert_eq!(v, &[i as u8; 10][..]);
         }
     }
 

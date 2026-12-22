@@ -257,7 +257,8 @@ impl InternalPage {
         self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
 
         // 5) insert child pointer at idx+1 (shift right by one)
-        self.children_shift_right_from(idx + 1);
+        // key_count is not yet incremented: key_count + 1 children are stored.
+        self.children_shift_right_from(idx + 1, self.key_count() as usize + 1);
         self.write_child_at(idx + 1, right_child)?;
 
         // 6) bump key_count
@@ -397,7 +398,9 @@ impl InternalPage {
     /// Push front a separator key and it's *left* child at idx 0. Used by borrowing ops.
     pub fn push_front(&mut self, sep_key_enc: &[u8], left_child: u64) -> Result<(), PageError> {
         self.insert_key_at(0, sep_key_enc)?;
-        self.children_shift_right_from(0);
+        // insert_key_at counted the new key but added no child (it reserved
+        // room for one): key_count children are stored.
+        self.children_shift_right_from(0, self.key_count() as usize);
         self.write_child_at(0, left_child)?;
         Ok(())
     }
@@ -466,33 +469,22 @@ impl InternalPage {
             return Err(PageError::PageFull {});
         }
 
-        // 3) move children array by Δk to keep it flush after key block
-        self.move_child_dir(delta_k)?;
-
-        // SPLICE inside the key-block region (one copy_within + one write)
-        //
-        // key block before: |<-- range --><-- rest -->|
-        // key block after:  |<-- insert_bytes --><--range--><-- rest -->|
+        // Shift the keys after the replaced one and the child pointers by Δk in
+        // one move. Moving the children first and the keys second, as before,
+        // overwrote the last keys whenever the new key was shorter (Δk < 0).
         let ks = self.keys_start();
         let old_len = self.key_block_len() as usize;
         let new_len = (old_len as isize + delta_k) as usize;
+        let tail_src_start = ks + range.end;
+        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
+        let children_end = self.children_end();
+        self.buf
+            .copy_within(tail_src_start..children_end, tail_dst_start);
         self.set_key_block_len(new_len as u16);
 
-        // shift tail
-        let tail_src_start = ks + range.end;
-        let tail_src_end = ks + old_len;
-        let tail_dst_start = (tail_src_start as isize + delta_k) as usize;
-        self.buf
-            .copy_within(tail_src_start..tail_src_end, tail_dst_start);
-
-        // write replacement bytes
+        // Write the new key into its (resized) place.
         let hole_start = ks + range.start;
-
         self.buf[hole_start..hole_start + repl.len()].copy_from_slice(&repl);
-
-        // adjust format metadata (restart offsets etc.)
-        //let kb_final = &mut self.buf[ks..ks + new_len];
-        //self.fmt().adjust_after_splice
         Ok(())
     }
 
@@ -602,12 +594,15 @@ impl InternalPage {
         Ok(())
     }
 
-    fn children_shift_right_from(&mut self, from: usize) {
+    /// Opens a gap at child `from` of the `count` stored, shifting it and the
+    /// later ones right by one; the caller has checked there is room for
+    /// `count + 1` children.
+    fn children_shift_right_from(&mut self, from: usize, count: usize) {
+        debug_assert!(from <= count);
         let base = self.children_base();
-        let len = self.key_count() as usize + 1; // current child count
         let src = base + from * CHILD_ID_SIZE;
         let dst = base + (from + 1) * CHILD_ID_SIZE;
-        let bytes = (len - from) * CHILD_ID_SIZE;
+        let bytes = (count - from) * CHILD_ID_SIZE;
         self.buf.copy_within(src..src + bytes, dst);
     }
 
@@ -797,6 +792,79 @@ mod tests {
 
     /// Filling a page with long keys ends in `PageFull`, never a panic, and
     /// every key and child written before that stays readable.
+    /// Replacing a key with a shorter one must not touch the keys after it
+    /// or the child pointers (they used to be overwritten when the children
+    /// moved before the keys).
+    #[test]
+    fn replace_key_with_shorter_and_longer_keeps_the_rest() {
+        let keys: Vec<Vec<u8>> = vec![
+            vec![b'a'; 50],
+            vec![b'b'; 20],
+            vec![b'c'; 20],
+            vec![b'd'; 20],
+        ];
+        for (idx, new_len) in [(0, 5), (1, 3), (2, 1), (3, 2), (0, 300), (1, 120)] {
+            let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+            page.write_leftmost_child(100).unwrap();
+            for (i, k) in keys.iter().enumerate() {
+                page.insert_encoded(k, 101 + i as u64).unwrap();
+            }
+            let new_key = vec![keys[idx][0]; new_len];
+            page.replace_key_at(idx, &new_key).unwrap();
+            let mut expect = keys.clone();
+            expect[idx] = new_key;
+            let scratch = &mut ScratchBuf::new();
+            for (i, k) in expect.iter().enumerate() {
+                assert_eq!(
+                    page.get_key_at(i, scratch).unwrap(),
+                    &k[..],
+                    "idx {idx}, len {new_len}"
+                );
+            }
+            for i in 0..=4 {
+                assert_eq!(
+                    page.read_child_at(i).unwrap(),
+                    100 + i as u64,
+                    "idx {idx}, len {new_len}"
+                );
+            }
+        }
+    }
+
+    /// `push_front` into a page with room for exactly one more key and child
+    /// must not write past the buffer (it shifted one child too many).
+    #[test]
+    fn push_front_into_a_page_with_exactly_enough_room() {
+        // Raw entries are 2 + len bytes, children 8. Fill with 100-byte keys,
+        // then size the pushed key to use the remaining space exactly.
+        let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+        page.write_leftmost_child(1).unwrap();
+        let mut n = 0u64;
+        let key = |i: u64| {
+            let mut k = vec![b'm'; 92];
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        };
+        while page.used_bytes() + 2 * (102 + CHILD_ID_SIZE) <= BUFFER_SIZE {
+            page.insert_encoded(&key(n), n + 2).unwrap();
+            n += 1;
+        }
+        let room = BUFFER_SIZE - page.used_bytes() - CHILD_ID_SIZE - 2;
+        page.push_front(&vec![b'a'; room], 999).unwrap();
+        assert_eq!(page.used_bytes(), BUFFER_SIZE);
+        let scratch = &mut ScratchBuf::new();
+        assert_eq!(page.get_key_at(0, scratch).unwrap(), &vec![b'a'; room][..]);
+        assert_eq!(page.read_child_at(0).unwrap(), 999);
+        assert_eq!(page.read_child_at(1).unwrap(), 1);
+        for i in 0..n {
+            assert_eq!(
+                page.get_key_at(i as usize + 1, scratch).unwrap(),
+                &key(i)[..]
+            );
+            assert_eq!(page.read_child_at(i as usize + 2).unwrap(), i + 2);
+        }
+    }
+
     /// Fills a page with keys of the given lengths (key `i` sorts before key
     /// `i + 1`, child `i + 1` to its right), then splits it around a new key
     /// of `new_len` bytes at every position, checking both halves.

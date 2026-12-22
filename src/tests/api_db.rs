@@ -757,7 +757,14 @@ fn mixed_key_lengths_match_model() {
     use std::collections::BTreeMap;
 
     const LENS: [usize; 8] = [8, 9, 16, 64, 200, 600, 1000, 1300];
-    for seed in 0..4u64 {
+    // Small orders too: at order 64 long keys leave ~10 entries per leaf, and a
+    // borrow needs a sibling with more than 32, so borrows never happen. Order
+    // 5 seed 0 shortened a separator in place (replace_key_at); order 16 seed
+    // 1 borrowed into a nearly full internal node (push_front).
+    for (order, seed) in [3u64, 5, 8, 16, 64]
+        .into_iter()
+        .flat_map(|o| (0..4u64).map(move |s| (o, s)))
+    {
         let mut rng = StdRng::seed_from_u64(seed);
         let n = 1500usize;
         // Each id keeps one key; its length is fixed per id.
@@ -771,7 +778,7 @@ fn mixed_key_lengths_match_model() {
 
         let dir = TempDir::new().unwrap();
         let db = Db::open(dir.path()).unwrap();
-        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", order).unwrap();
         let mut model = BTreeMap::new();
         let check = |model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str| {
             let scan: Vec<(Vec<u8>, Vec<u8>)> = t
@@ -785,7 +792,7 @@ fn mixed_key_lengths_match_model() {
                         .iter()
                         .zip(model)
                         .all(|(a, b)| a.0 == *b.0 && a.1 == *b.1),
-                "seed {seed}: tree differs from model {what}"
+                "order {order}, seed {seed}: tree differs from model {what}"
             );
         };
 
@@ -807,13 +814,13 @@ fn mixed_key_lengths_match_model() {
                 t.put(&keys[id], &v).unwrap();
                 model.insert(keys[id].clone(), v);
             } else {
-                let deleted = t
-                    .delete(&keys[id])
-                    .unwrap_or_else(|e| panic!("seed {seed}: delete at step {step}: {e:?}"));
+                let deleted = t.delete(&keys[id]).unwrap_or_else(|e| {
+                    panic!("order {order}, seed {seed}: delete at step {step}: {e:?}")
+                });
                 assert_eq!(
                     deleted,
                     model.remove(&keys[id]).is_some(),
-                    "seed {seed}, step {step}"
+                    "order {order}, seed {seed}, step {step}"
                 );
             }
             if step % 250 == 0 {
@@ -827,9 +834,10 @@ fn mixed_key_lengths_match_model() {
         left.shuffle(&mut rng);
         for (i, k) in left.iter().enumerate() {
             assert!(
-                t.delete(k)
-                    .unwrap_or_else(|e| panic!("seed {seed}: final delete #{i}: {e:?}")),
-                "seed {seed}: final delete #{i} found nothing"
+                t.delete(k).unwrap_or_else(|e| panic!(
+                    "order {order}, seed {seed}: final delete #{i}: {e:?}"
+                )),
+                "order {order}, seed {seed}: final delete #{i} found nothing"
             );
             model.remove(k);
             if i % 100 == 0 {
@@ -839,6 +847,34 @@ fn mixed_key_lengths_match_model() {
         check(&model, "at the end");
         assert_eq!(t.len().unwrap(), 0);
     }
+}
+
+/// A borrow replaces the parent's separator with the borrowed key, which can
+/// be much longer than the old one. If the parent has no room, the borrow
+/// must be skipped (merge or leave underfull), not fail the delete.
+#[test]
+fn delete_when_borrow_separator_does_not_fit_in_parent() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 5).unwrap();
+    for i in 0..=10u8 {
+        let len = if matches!(i, 2 | 4 | 6) { 1300 } else { 1 };
+        t.put(&vec![i; len], &vec![0]).unwrap();
+    }
+    t.put(&vec![7; 1000], &vec![0]).unwrap();
+    assert!(t.delete(&vec![10]).unwrap());
+    assert!(t.delete(&vec![9]).unwrap());
+    let keys: Vec<Vec<u8>> = t
+        .range_from(&Vec::new())
+        .unwrap()
+        .map(|e| e.unwrap().0)
+        .collect();
+    let mut expect: Vec<Vec<u8>> = (0..=8u8)
+        .map(|i| vec![i; if matches!(i, 2 | 4 | 6) { 1300 } else { 1 }])
+        .collect();
+    expect.push(vec![7; 1000]);
+    expect.sort();
+    assert_eq!(keys, expect);
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +1016,141 @@ fn range_empty_result() {
         .unwrap();
 
     assert!(results.is_empty());
+}
+
+/// Writes `n` keys `k -> "v{k}"` to tree `t` (order 32), closes the database,
+/// and returns the live leaf pages with their first key, read from the file.
+/// Live means reachable from the committed root: freed pages may still hold
+/// old copies of leaves.
+fn live_leaves(dir: &std::path::Path, n: u64) -> Vec<(u64, u64)> {
+    use std::os::unix::fs::FileExt;
+    {
+        let db = Db::open(dir).unwrap();
+        let t = db.create_tree::<u64, String>("t", 32).unwrap();
+        for k in 0..n {
+            t.put(&k, &format!("v{k}")).unwrap();
+        }
+        drop(t);
+        db.close().unwrap();
+    }
+    let live = database::open::<FilePageStorage, _>(dir)
+        .unwrap()
+        .live_pages();
+    let file = std::fs::File::open(dir.join("data.db")).unwrap();
+    let mut leaves: Vec<(u64, u64)> = live
+        .into_iter()
+        .filter_map(|p| {
+            // Leaf header: kind u8 (1 = leaf), keyfmt u8, key_count u16, ...
+            // (12 bytes); then [u16 len | key], u64 keys big-endian.
+            let mut buf = [0u8; 22];
+            file.read_exact_at(&mut buf, p * crate::layout::PAGE_SIZE as u64)
+                .unwrap();
+            (buf[0] == 1 && buf[2..4] != [0, 0])
+                .then(|| (p, u64::from_be_bytes(buf[14..22].try_into().unwrap())))
+        })
+        .collect();
+    leaves.sort_by_key(|&(_, first)| first);
+    leaves
+}
+
+fn write_at(dir: &std::path::Path, offset: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("data.db"))
+        .unwrap()
+        .write_all_at(bytes, offset)
+        .unwrap();
+}
+
+/// A scan that cannot read the next leaf must report it, not end as if the
+/// range were complete; it used to drop the error and stop. A page that does
+/// not decode is `Corruption`, not `Internal` (which means a bug).
+#[test]
+fn scan_over_a_damaged_leaf_reports_corruption() {
+    let dir = TempDir::new().unwrap();
+    let n = 3000u64;
+    let leaves = live_leaves(dir.path(), n);
+    // A leaf in the middle: reached only after moving on from earlier ones.
+    let (page, first_key) = leaves[leaves.len() / 2];
+    write_at(dir.path(), page * crate::layout::PAGE_SIZE as u64, &[0xFF]); // unknown node kind
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let mut scan = t.range_from(&0).unwrap();
+    for k in 0..first_key {
+        assert_eq!(scan.next().unwrap().unwrap(), (k, format!("v{k}")));
+    }
+    match scan.next() {
+        Some(Err(ApiError::Corruption(msg))) => assert!(msg.contains("node type"), "{msg}"),
+        other => panic!(
+            "expected Corruption after key {}, got {other:?}",
+            first_key - 1
+        ),
+    }
+    assert!(scan.next().is_none(), "the scan ends after the error");
+    assert!(matches!(t.get(&first_key), Err(ApiError::Corruption(_))));
+}
+
+/// An entry that cannot be read inside the current leaf ends the scan after
+/// its error; the iterator used to return the same error on every call.
+#[test]
+fn scan_ends_after_an_unreadable_entry() {
+    let dir = TempDir::new().unwrap();
+    let leaves = live_leaves(dir.path(), 3000);
+    let (page, first_key) = leaves[0];
+    assert_eq!(first_key, 0);
+    // Leaf header bytes 6..8 are `values_hi`: past every value's offset, so
+    // each slot reads as outside the value arena.
+    write_at(
+        dir.path(),
+        page * crate::layout::PAGE_SIZE as u64 + 6,
+        &4096u16.to_le_bytes(),
+    );
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let mut scan = t.range_from(&0).unwrap();
+    assert!(matches!(scan.next(), Some(Err(ApiError::Corruption(_)))));
+    assert!(scan.next().is_none(), "the scan ends after the error");
+}
+
+/// The commit failpoint fails only the tree it names, changes nothing, and
+/// leaks no page; other trees keep committing, and the tree recovers once the
+/// failpoint is removed.
+#[cfg(feature = "failpoints")]
+#[test]
+fn commit_failpoint_fails_only_the_named_tree() {
+    const FP: &str = "tree::commit::try_commit_failure";
+    let scenario = fail::FailScenario::setup();
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let a = db.create_tree::<u64, String>("a", 8).unwrap();
+        let b = db.create_tree::<u64, String>("b", 8).unwrap();
+        for k in 0..100u64 {
+            a.put(&k, &format!("a{k}")).unwrap();
+        }
+        fail::cfg(FP, &format!("return({})", db.tree_id("a"))).unwrap();
+        for k in 100..120u64 {
+            match a.put(&k, &format!("a{k}")) {
+                Err(ApiError::Internal(msg)) => assert!(msg.contains("test injection"), "{msg}"),
+                other => panic!("expected the injected failure, got {other:?}"),
+            }
+            b.put(&k, &format!("b{k}")).unwrap();
+        }
+        fail::remove(FP);
+        a.put(&200, &"a200".to_string()).unwrap();
+
+        assert_eq!(a.len().unwrap(), 101);
+        assert_eq!(a.get(&110).unwrap(), None);
+        assert_eq!(a.get(&200).unwrap(), Some("a200".to_string()));
+        assert_eq!(b.len().unwrap(), 20);
+        drop((a, b));
+        db.close().unwrap();
+    }
+    assert_every_page_accounted(dir.path(), "after injected failures");
+    scenario.teardown();
 }
 
 // ---------------------------------------------------------------------------

@@ -71,7 +71,7 @@ used by `storage` and `bplustree`). `tree_spec` and the lower layers do not impo
 ```
 
 All checksums are CRC-32C. Checksum offsets are derived with `offset_of!` and pinned by
-compile-time assertions. `tests/format_golden.rs` writes each structure below with the
+compile-time assertions. `src/tests/format_golden.rs` writes each structure below with the
 production code and compares it byte for byte with the layout described here.
 
 ### Superblock (page 0)
@@ -111,6 +111,11 @@ unknown `incompat` bit fails the open with `IncompatibleFormat`, naming the bits
 
 On open the log is replayed into the catalog. A truncated trailing record (crash during
 append) is skipped; a CRC mismatch on a complete record is corruption.
+
+A log instead of a catalog page: appends are atomic without double-buffering a page, the
+number of trees is not bounded by a page, and renames and deletes are small appends. Open
+time grows with the number of records; a compaction into a single checkpoint record would
+bound it.
 
 Each record is appended and fsynced before the change it records takes effect in
 memory. A failed append or fsync poisons the database (see *Fail-stop*): a partial
@@ -185,11 +190,6 @@ while removing a tree, so a tree being dropped cannot be re-registered.
    become unreadable since step 0, the node pages are left allocated rather than guessed.
 5. Free its two metadata pages (only the tree's own commits write them, and its gate is
    closed).
-
-A log instead of a catalog page: appends are atomic without double-buffering a page, the
-number of trees is not bounded by a page, and renames and deletes are small appends. Open
-time grows with the number of records; a compaction into a single checkpoint record would
-bound it.
 
 ---
 
@@ -294,8 +294,8 @@ pinning and takes the root and height from it; a transaction holds no snapshot b
 `txn()` and `commit`, so its operations apply to the state committed at commit time.
 Per insert:
 
-1. Reject keys over `MAX_KEY_LEN` (1348 bytes) and entries over `MAX_ENTRY_PAYLOAD`
-   (2036 bytes); see below.
+1. Reject keys over `MAX_KEY_LEN` and entries over `MAX_ENTRY_PAYLOAD` (see *Physical
+   fullness*).
 2. Walk from the root to the leaf, recording `(page, child index)` per level.
 3. Insert or replace in the leaf. On `PageFull`, split and retry from the new root; if the
    leaf exceeds `max_keys`, split and propagate.
@@ -313,7 +313,7 @@ the order is reached.
 | `insert_at`/`replace_at` → `PageFull` | split leaf, retry from new root |
 | `keys_len() > max_keys` | split leaf, propagate |
 | `insert_separator_at` → `PageFull` | split internal node around the new separator, by bytes (`split_with_separator`) |
-| borrow target full | skip borrow, try merge |
+| borrow does not fit (the receiving node, or the parent's new separator, which can be much longer) | skip borrow, try merge; a borrow runs on copies and changes nothing unless every step fits |
 | leaf merge would not fit (`can_merge_physically`) | skip merge |
 | internal merge (separator included) exceeds `max_keys` or a page | skip merge; built on a copy, so the parent is unchanged |
 | neither borrow nor merge possible | keep the node underfull |
@@ -352,7 +352,10 @@ Each tree publishes `(root_id, height, txn_id)` as one `AtomicU128` word.
                WriteTransaction retries from the new root (MAX_COMMIT_RETRIES = 10)
 ```
 
-- The new root is visible to in-process readers at step 3, before it is durable.
+- The new root is visible to in-process readers at step 3, before it is durable. The
+  second `fdatasync` makes it durable: a crash before it leaves the previous commit, or the
+  new one if its metadata reached disk intact. Pages written for a commit that did not
+  become durable are unreachable; the next open's freelist rebuild frees them.
 - `txn_id` increases on every commit, so a stale CAS can never match a reused value (no
   ABA). On targets without a native 128-bit CAS, `portable_atomic` falls back to a lock;
   x86-64 and AArch64 have one.
@@ -387,13 +390,6 @@ behind the root, and racing commits on one tree would lose each other's updates.
 instead pins an epoch, reads the root, and walks the tree, summing each leaf's `key_count`
 header: one page read per node, no entry decoded, exact for that one version. `is_empty()`
 stops at the first non-empty leaf.
-
-### Durability
-
-The second `fdatasync` makes the commit durable. A crash before it leaves the previous
-commit, or the new one if its metadata reached disk intact. Pages written for a commit that
-did not become durable are unreachable and are returned to the freelist by the rebuild on
-the next open.
 
 ### Group flush
 
