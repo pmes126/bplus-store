@@ -14,7 +14,7 @@
 //! over cold leaf pages will not evict frequently-accessed root/internal nodes.
 
 use crate::bplustree::NodeView;
-use crate::codec::bincode::NoopNodeViewCodec;
+use crate::codec::bincodec::NoopNodeViewCodec;
 use crate::layout::PAGE_SIZE;
 use crate::storage::{NodeStorage, PageStorage, StorageError};
 
@@ -33,7 +33,7 @@ pub const DEFAULT_CACHE_CAPACITY: usize = 16_384;
 /// upper internal nodes stay cached even under full range scans.
 ///
 /// Cache correctness relies on COW: a page ID's content is immutable once
-/// written. Entries are explicitly removed by [`free_node`] when the page is
+/// written. Entries are explicitly removed by [`NodeStorage::free_node`] when the page is
 /// reclaimed by epoch-based GC (and may be reallocated).
 pub struct PagedNodeStorage<S: PageStorage> {
     store: Arc<S>,

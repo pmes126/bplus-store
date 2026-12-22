@@ -546,10 +546,8 @@ where
     S: NodeStorage + Send + Sync + 'static,
     P: PageStorage + Send + Sync + 'static,
 {
-    /// Opens a [`BPlusTree`] over existing on-disk data without writing any nodes or metadata.
-    ///
-    /// Unlike [`new`], `open` does not initialise a root node, making it safe to call when
-    /// reopening a previously persisted tree after a crash or restart.
+    /// Opens a [`BPlusTree`] over the root and metadata in `meta`; writes
+    /// nothing.
     ///
     /// `active_slot` is the metadata slot `meta` was read from; the next
     /// commit writes the other one.
@@ -1729,7 +1727,6 @@ where
         *self.after_publish_hook.lock().unwrap() = hook;
     }
 
-    #[cfg(any(test, feature = "testing"))]
     /// Force-publishes the given metadata without a CAS; for testing only.
     #[cfg(test)]
     pub fn test_force_publish(&self, metadata: &Metadata) {
@@ -1738,7 +1735,6 @@ where
         self.committed.swap(word, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "testing"))]
     /// Returns the epoch manager; for testing only.
     #[cfg(test)]
     pub fn get_epoch_mgr(&self) -> &EpochManager {

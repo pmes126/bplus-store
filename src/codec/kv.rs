@@ -6,9 +6,9 @@
 //! relationship at construction time.
 //!
 //! Implementations delegate to the buffer-oriented codecs in
-//! [`super::bincode`] so that encoding logic lives in one place.
+//! [`super::bincodec`] so that encoding logic lives in one place.
 
-use crate::codec::bincode::{BeU64, RawBuf, Utf8};
+use crate::codec::bincodec::{BeU64, RawBuf, Utf8};
 use crate::codec::{KeyCodec as BufKeyCodec, ValueCodec as BufValueCodec};
 use crate::tree_spec::KeyEncodingId;
 use std::error::Error;
@@ -154,7 +154,7 @@ fn buf_decode_value<V, C: BufValueCodec<V>>(bytes: &[u8]) -> Result<V, DecodeErr
 }
 
 // ---------------------------------------------------------------------------
-// Built-in KeyCodec impls — delegate to bincode codecs
+// Built-in KeyCodec impls — delegate to the buffer-level codecs
 // ---------------------------------------------------------------------------
 
 impl KeyCodec for u64 {
@@ -198,7 +198,7 @@ impl KeyCodec for Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in ValueCodec impls — delegate to bincode codecs
+// Built-in ValueCodec impls — delegate to the buffer-level codecs
 // ---------------------------------------------------------------------------
 
 impl ValueCodec for Vec<u8> {
