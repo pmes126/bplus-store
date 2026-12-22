@@ -325,6 +325,75 @@ impl InternalPage {
         Ok(())
     }
 
+    /// Splits this page as if separator `key`, with right child `right_child`,
+    /// had been inserted at `pos`; for a page too full to take it. Returns the
+    /// left half, the right half and the key promoted between them. `self` is
+    /// unchanged.
+    ///
+    /// The promoted key is chosen by bytes, not by count: with keys of mixed
+    /// lengths a count split can leave one half too full for the new key.
+    /// Weighing each key with its right child, the promoted key is the first
+    /// whose end reaches half the total, so each half holds at most half the
+    /// total plus one child pointer. Keys are at most `MAX_KEY_LEN`, so the
+    /// total is at most a page plus one entry and each half fits.
+    pub fn split_with_separator(
+        &self,
+        pos: usize,
+        key: &[u8],
+        right_child: u64,
+    ) -> Result<(InternalPage, InternalPage, Vec<u8>), PageError> {
+        let count = self.key_count() as usize;
+        if pos > count {
+            return Err(PageError::IndexOutOfBounds {});
+        }
+        let mut scratch = ScratchBuf::new();
+        let mut keys = (0..count)
+            .map(|i| self.get_key_at(i, &mut scratch).map(<[u8]>::to_vec))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut children = (0..=count)
+            .map(|i| self.read_child_at(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        keys.insert(pos, key.to_vec());
+        children.insert(pos + 1, right_child);
+
+        // Each half keeps at least one key, and one is promoted.
+        let n = keys.len();
+        if n < 3 {
+            return Err(PageError::PageFull {});
+        }
+        let fmt = self.key_fmt();
+        let weight = |k: &Vec<u8>| {
+            let mut enc = Vec::new();
+            fmt.encode_all(&[k.as_slice()], &mut enc);
+            enc.len() + CHILD_ID_SIZE
+        };
+        let weights: Vec<usize> = keys.iter().map(weight).collect();
+        let half = weights.iter().sum::<usize>().div_ceil(2);
+        let mut mid = 0;
+        let mut before = 0;
+        while mid < n - 1 && before + weights[mid] < half {
+            before += weights[mid];
+            mid += 1;
+        }
+        let mid = mid.clamp(1, n - 2);
+
+        let keyfmt = KeyFormat::from_id(self.keyfmt_id()).ok_or(PageError::CorruptedData {
+            msg: format!("unknown key format id {}", self.keyfmt_id()),
+        })?;
+        // A half: its leftmost child, then each key with its right child.
+        let build = |keys_range: std::ops::Range<usize>| -> Result<InternalPage, PageError> {
+            let mut page = InternalPage::new(keyfmt);
+            page.write_leftmost_child(children[keys_range.start])?;
+            for i in keys_range {
+                page.append(&keys[i], children[i + 1])?;
+            }
+            Ok(page)
+        };
+        let left = build(0..mid)?;
+        let right = build(mid + 1..n)?;
+        Ok((left, right, keys.swap_remove(mid)))
+    }
+
     /// Push front a separator key and it's *left* child at idx 0. Used by borrowing ops.
     pub fn push_front(&mut self, sep_key_enc: &[u8], left_child: u64) -> Result<(), PageError> {
         self.insert_key_at(0, sep_key_enc)?;
@@ -728,6 +797,84 @@ mod tests {
 
     /// Filling a page with long keys ends in `PageFull`, never a panic, and
     /// every key and child written before that stays readable.
+    /// Fills a page with keys of the given lengths (key `i` sorts before key
+    /// `i + 1`, child `i + 1` to its right), then splits it around a new key
+    /// of `new_len` bytes at every position, checking both halves.
+    fn check_split_with_separator(lens: &[usize], new_len: usize) {
+        // Even ranks for existing keys, odd ranks for the new key, so the
+        // new key can go between any two.
+        let key = |rank: u64, len: usize| {
+            let mut k = rank.to_be_bytes().to_vec();
+            k.resize(len.max(8), 0xCD);
+            k
+        };
+        let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
+        page.write_leftmost_child(1000).unwrap();
+        let mut filled = 0;
+        for (i, &len) in lens.iter().enumerate() {
+            if page
+                .insert_encoded(&key(2 * i as u64 + 2, len), i as u64 + 1)
+                .is_err()
+            {
+                break;
+            }
+            filled += 1;
+        }
+        let scratch = &mut ScratchBuf::new();
+        for pos in 0..=filled {
+            let new_key = key(2 * pos as u64 + 1, new_len);
+            let (left, right, promoted) = page.split_with_separator(pos, &new_key, 9999).unwrap();
+            // Reassemble: left keys, promoted, right keys must be the
+            // original sequence with the new key at `pos`.
+            let mut expect_keys: Vec<Vec<u8>> = (0..filled)
+                .map(|i| page.get_key_at(i, scratch).unwrap().to_vec())
+                .collect();
+            expect_keys.insert(pos, new_key.clone());
+            let mut expect_children: Vec<u64> = (0..=filled)
+                .map(|i| page.read_child_at(i).unwrap())
+                .collect();
+            expect_children.insert(pos + 1, 9999);
+
+            let (lk, rk) = (left.key_count() as usize, right.key_count() as usize);
+            assert!(lk >= 1 && rk >= 1, "pos {pos}: empty half");
+            let mut keys = Vec::new();
+            let mut children = Vec::new();
+            for (half, n) in [(&left, lk), (&right, rk)] {
+                assert!(half.used_bytes() <= BUFFER_SIZE);
+                children.push(half.read_child_at(0).unwrap());
+                for i in 0..n {
+                    keys.push(half.get_key_at(i, scratch).unwrap().to_vec());
+                    children.push(half.read_child_at(i + 1).unwrap());
+                }
+                if keys.len() == lk {
+                    keys.push(promoted.clone());
+                }
+            }
+            assert_eq!(keys, expect_keys, "pos {pos}");
+            assert_eq!(children, expect_children, "pos {pos}");
+        }
+    }
+
+    #[test]
+    fn split_with_separator_fits_worst_cases() {
+        use crate::bplustree::tree::MAX_KEY_LEN;
+        let max = MAX_KEY_LEN;
+        // Three maximum keys fill a page; split around a fourth.
+        check_split_with_separator(&[max; 3], max);
+        // Long keys bunched at the start or the end of short ones: a count
+        // split leaves the long keys together in one half.
+        let mut long_first = vec![max, max];
+        long_first.extend([8; 200]);
+        check_split_with_separator(&long_first, max);
+        let mut long_last = vec![8; 150];
+        long_last.extend([max, max]);
+        check_split_with_separator(&long_last, max);
+        // Short keys only, and a short new key into long keys.
+        check_split_with_separator(&[8; 400], 8);
+        check_split_with_separator(&[max; 3], 8);
+        check_split_with_separator(&[700, 8, 1300, 8, 8, 1000, 8], max);
+    }
+
     /// Deleting a separator from a full page must not read past the last
     /// child pointer. With 1,009-byte keys (1,001 + 8) four entries fill the
     /// buffer exactly, so a one-pointer overread would panic.

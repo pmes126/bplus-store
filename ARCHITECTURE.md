@@ -312,7 +312,7 @@ the order is reached.
 |-----------|----------|
 | `insert_at`/`replace_at` → `PageFull` | split leaf, retry from new root |
 | `keys_len() > max_keys` | split leaf, propagate |
-| `insert_separator_at` → `PageFull` | split internal node |
+| `insert_separator_at` → `PageFull` | split internal node around the new separator, by bytes (`split_with_separator`) |
 | borrow target full | skip borrow, try merge |
 | leaf merge would not fit (`can_merge_physically`) | skip merge |
 | internal merge (separator included) exceeds `max_keys` or a page | skip merge; built on a copy, so the parent is unchanged |
@@ -328,7 +328,10 @@ Two limits make every split possible, both derived from the page layout:
 - `MAX_KEY_LEN = (internal BUFFER_SIZE - 4 × 8) / 3 - 2 = 1348` bytes, so a full internal
   node holds at least three separators with their `u16` length prefixes and four child
   pointers: a split moves the middle one up and keeps one on each side. Pinned by a
-  compile-time assertion.
+  compile-time assertion. A split for a separator that does not fit picks the promoted
+  key by bytes, not count: with mixed key lengths a count split can leave one half too
+  full for the new key. The promoted key is the first whose end reaches half the total,
+  so each half holds at most half of a page plus one entry, which fits.
 - For the same reason the order must be at least 3 (`MIN_ORDER`): a node splits when it
   holds more than `order - 1` keys. `create_tree` rejects smaller orders.
 

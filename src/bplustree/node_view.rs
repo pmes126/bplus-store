@@ -295,6 +295,28 @@ impl NodeView {
         self.used_bytes() + other.used_bytes() <= buffer_cap
     }
 
+    /// Splits a full internal node around a new separator (see
+    /// [`InternalPage::split_with_separator`]): returns the left half, the
+    /// right half and the key promoted between them. `self` is unchanged.
+    pub fn split_internal_with_separator(
+        &self,
+        pos: usize,
+        key: &[u8],
+        right_child: u64,
+    ) -> Result<(NodeView, NodeView, Vec<u8>), NodeViewError> {
+        match self {
+            NodeView::Internal { page, .. } => {
+                let (left, right, promoted) = page.split_with_separator(pos, key, right_child)?;
+                let half = |page| NodeView::Internal {
+                    page,
+                    page_id: None,
+                };
+                Ok((half(left), half(right), promoted))
+            }
+            NodeView::Leaf { .. } => Err(NodeViewError::WrongKind),
+        }
+    }
+
     /// Splits the node at `idx`, returning the new right half.
     pub fn split_off(&mut self, idx: usize) -> Result<NodeView, NodeViewError> {
         match self {

@@ -976,30 +976,11 @@ where
                 }
                 Err(NodeViewError::Page(PageError::PageFull {})) => {
                     // Internal page is physically full before reaching max_keys.
-                    // The old child at insert_pos has already been replaced with `left`.
-                    // Split the node first, then insert separator+right into the correct half.
-                    let SplitResult::SplitNodes {
-                        mut left_node,
-                        mut right_node,
-                        split_key,
-                    } = self.split_internal_node(node)?;
-
-                    if key.as_slice() < split_key.as_slice() {
-                        // Find insertion position in the left half.
-                        let idx = match left_node.lower_bound(&key) {
-                            Ok(i) => i + 1,
-                            Err(i) => i,
-                        };
-                        left_node.insert_separator_at(idx, &key, right)?;
-                    } else {
-                        // Find insertion position in the right half.
-                        let idx = match right_node.lower_bound(&key) {
-                            Ok(i) => i + 1,
-                            Err(i) => i,
-                        };
-                        right_node.insert_separator_at(idx, &key, right)?;
-                    }
-
+                    // The old child at insert_pos has already been replaced with
+                    // `left`. Split around the new separator by bytes, so both
+                    // halves fit whatever the key lengths.
+                    let (left_node, right_node, split_key) =
+                        node.split_internal_with_separator(insert_pos, &key, right)?;
                     left = self.write_node_view(&left_node, track)?;
                     right = self.write_node_view(&right_node, track)?;
                     key = split_key;

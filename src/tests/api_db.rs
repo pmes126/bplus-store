@@ -746,6 +746,101 @@ fn interleaved_puts_and_deletes_with_long_keys_match_model() {
     }
 }
 
+/// Keys of very different lengths side by side: borrows and merges then
+/// replace parent separators with longer or shorter ones. Fill, then random
+/// puts and deletes, then delete everything, comparing a full scan with a
+/// reference map along the way.
+#[test]
+fn mixed_key_lengths_match_model() {
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use std::collections::BTreeMap;
+
+    const LENS: [usize; 8] = [8, 9, 16, 64, 200, 600, 1000, 1300];
+    for seed in 0..4u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let n = 1500usize;
+        // Each id keeps one key; its length is fixed per id.
+        let keys: Vec<Vec<u8>> = (0..n)
+            .map(|id| {
+                let mut k = format!("{id:06}").into_bytes();
+                k.resize(*LENS.choose(&mut rng).unwrap(), b'x');
+                k
+            })
+            .collect();
+
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<Vec<u8>, Vec<u8>>("t", 64).unwrap();
+        let mut model = BTreeMap::new();
+        let check = |model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str| {
+            let scan: Vec<(Vec<u8>, Vec<u8>)> = t
+                .range_from(&Vec::new())
+                .unwrap()
+                .map(|e| e.unwrap())
+                .collect();
+            assert!(
+                scan.len() == model.len()
+                    && scan
+                        .iter()
+                        .zip(model)
+                        .all(|(a, b)| a.0 == *b.0 && a.1 == *b.1),
+                "seed {seed}: tree differs from model {what}"
+            );
+        };
+
+        // 1. Fill in random order.
+        let mut ids: Vec<usize> = (0..n).collect();
+        ids.shuffle(&mut rng);
+        for &id in &ids {
+            let v = vec![id as u8; rng.gen_range(0..40)];
+            t.put(&keys[id], &v).unwrap();
+            model.insert(keys[id].clone(), v);
+        }
+        check(&model, "after fill");
+
+        // 2. Random puts and deletes.
+        for step in 0..4000 {
+            let id = rng.gen_range(0..n);
+            if rng.gen_bool(0.4) {
+                let v = vec![step as u8; rng.gen_range(0..40)];
+                t.put(&keys[id], &v).unwrap();
+                model.insert(keys[id].clone(), v);
+            } else {
+                let deleted = t
+                    .delete(&keys[id])
+                    .unwrap_or_else(|e| panic!("seed {seed}: delete at step {step}: {e:?}"));
+                assert_eq!(
+                    deleted,
+                    model.remove(&keys[id]).is_some(),
+                    "seed {seed}, step {step}"
+                );
+            }
+            if step % 250 == 0 {
+                check(&model, &format!("at step {step}"));
+            }
+        }
+        check(&model, "after random ops");
+
+        // 3. Delete everything left, in random order.
+        let mut left: Vec<Vec<u8>> = model.keys().cloned().collect();
+        left.shuffle(&mut rng);
+        for (i, k) in left.iter().enumerate() {
+            assert!(
+                t.delete(k)
+                    .unwrap_or_else(|e| panic!("seed {seed}: final delete #{i}: {e:?}")),
+                "seed {seed}: final delete #{i} found nothing"
+            );
+            model.remove(k);
+            if i % 100 == 0 {
+                check(&model, &format!("after final delete #{i}"));
+            }
+        }
+        check(&model, "at the end");
+        assert_eq!(t.len().unwrap(), 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
