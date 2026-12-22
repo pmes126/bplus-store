@@ -143,11 +143,20 @@ impl From<crate::bplustree::tree::TreeError> for ApiError {
             E::Storage(e) => e.into(),
             E::Commit(e) => e.into(),
             E::Metadata(MetadataError::Io(e)) => ApiError::Io(e),
-            e @ (E::BadInput(_)
-            | E::Invariant(_)
-            | E::NodeNotFound(_)
-            | E::Metadata(_)
-            | E::NodeView(_)) => ApiError::Internal(e.to_string()),
+            // A metadata page that fails its checksum or cannot be read as one.
+            e @ E::Metadata(MetadataError::ChecksumMismatch | MetadataError::Corrupt(_)) => {
+                ApiError::Corruption(e.to_string())
+            }
+            // A node page whose header or layout does not hold together.
+            e @ E::NodeView(
+                crate::bplustree::node_view::NodeViewError::UnknownKeyFormat(_)
+                | crate::bplustree::node_view::NodeViewError::Page(
+                    crate::page::PageError::CorruptedData { .. },
+                ),
+            ) => ApiError::Corruption(e.to_string()),
+            e @ (E::BadInput(_) | E::Invariant(_) | E::NodeNotFound(_) | E::NodeView(_)) => {
+                ApiError::Internal(e.to_string())
+            }
         }
     }
 }
@@ -163,8 +172,15 @@ impl From<crate::bplustree::tree::CommitError> for ApiError {
 
 impl From<crate::storage::StorageError> for ApiError {
     fn from(e: crate::storage::StorageError) -> Self {
+        use crate::codec::CodecError as C;
+        use crate::storage::StorageError as S;
         match e {
-            crate::storage::StorageError::Io(e) => ApiError::Io(e),
+            S::Io(e) | S::Codec(C::Io { source: e }) => ApiError::Io(e),
+            // A page read from disk that does not decode as a node: damage,
+            // not a bug (encoding failures stay `Internal`).
+            e @ S::Codec(C::DecodeFailure { .. } | C::Truncated {} | C::FromSliceError { .. }) => {
+                ApiError::Corruption(e.to_string())
+            }
             e => ApiError::Internal(e.to_string()),
         }
     }

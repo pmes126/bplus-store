@@ -1018,6 +1018,64 @@ fn range_empty_result() {
     assert!(results.is_empty());
 }
 
+/// A scan that cannot read the next leaf must report it, not end as if the
+/// range were complete; it used to drop the error and stop. A page that does
+/// not decode is `Corruption`, not `Internal` (which means a bug).
+#[test]
+fn scan_over_a_damaged_leaf_reports_corruption() {
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new().unwrap();
+    let n = 3000u64;
+    {
+        let db = Db::open(dir.path()).unwrap();
+        let t = db.create_tree::<u64, String>("t", 32).unwrap();
+        for k in 0..n {
+            t.put(&k, &format!("v{k}")).unwrap();
+        }
+        drop(t);
+        db.close().unwrap();
+    }
+    // A leaf (kind byte 1) whose first key lies in the middle of the range:
+    // reached by the scan only after moving on from earlier leaves.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("data.db"))
+        .unwrap();
+    let pages = file.metadata().unwrap().len() / crate::layout::PAGE_SIZE as u64;
+    let (page, first_key) = (16..pages)
+        .find_map(|p| {
+            let mut buf = [0u8; 22];
+            file.read_exact_at(&mut buf, p * crate::layout::PAGE_SIZE as u64)
+                .unwrap();
+            // Header: kind u8, keyfmt u8, key_count u16, ... (12 bytes); then
+            // [u16 len | key], u64 keys big-endian.
+            let first = u64::from_be_bytes(buf[14..22].try_into().unwrap());
+            (buf[0] == 1 && buf[2..4] != [0, 0] && first > n / 3 && first < n / 2)
+                .then_some((p, first))
+        })
+        .expect("a leaf in the middle");
+    file.write_all_at(&[0xFF], page * crate::layout::PAGE_SIZE as u64)
+        .unwrap(); // unknown node kind
+    drop(file);
+
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.open_tree::<u64, String>("t").unwrap();
+    let mut scan = t.range_from(&0).unwrap();
+    for k in 0..first_key {
+        assert_eq!(scan.next().unwrap().unwrap(), (k, format!("v{k}")));
+    }
+    match scan.next() {
+        Some(Err(ApiError::Corruption(msg))) => assert!(msg.contains("node type"), "{msg}"),
+        other => panic!(
+            "expected Corruption after key {}, got {other:?}",
+            first_key - 1
+        ),
+    }
+    assert!(scan.next().is_none(), "the scan ends after the error");
+    assert!(matches!(t.get(&first_key), Err(ApiError::Corruption(_))));
+}
+
 // ---------------------------------------------------------------------------
 // Multiple named trees
 // ---------------------------------------------------------------------------

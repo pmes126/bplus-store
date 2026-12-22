@@ -31,8 +31,11 @@ pub struct BPlusTreeIter<'a, S: NodeStorage> {
     pos: usize,
     /// Exclusive upper bound; `None` means unbounded (scan to end of tree).
     end: Option<Vec<u8>>,
-    /// Once true, `next()` always returns `None`.
+    /// Once true, `next()` always returns `None` (after `pending_err`).
     done: bool,
+    /// An error reaching the next leaf, returned by the call after the entry
+    /// that preceded it, so a failed scan never looks complete.
+    pending_err: Option<TreeError>,
     /// Pinned epoch — keeps COW pages alive for the duration of the scan.
     /// Declared last so it is dropped after `leaf` and `stack`.
     _guard: ReaderGuard<'a>,
@@ -57,6 +60,7 @@ impl<'a, S: NodeStorage> BPlusTreeIter<'a, S> {
             pos: 0,
             end: end.map(|e| e.to_vec()),
             done: false,
+            pending_err: None,
             _guard: guard,
         };
         iter.seek_to_start(root_id, start)?;
@@ -168,6 +172,9 @@ impl<'a, S: NodeStorage> Iterator for BPlusTreeIter<'a, S> {
     type Item = Result<(Vec<u8>, Vec<u8>), TreeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.pending_err.take() {
+            return Some(Err(e));
+        }
         if self.done {
             return None;
         }
@@ -196,10 +203,12 @@ impl<'a, S: NodeStorage> Iterator for BPlusTreeIter<'a, S> {
         // Advance cursor.
         self.pos += 1;
         if self.pos >= leaf.keys_len() {
-            if let Err(_e) = self.advance_leaf() {
+            if let Err(e) = self.advance_leaf() {
+                // Yield the current entry now and the error on the next call,
+                // then end: stopping silently would look like the end of the
+                // range.
                 self.done = true;
-                // Yield the current entry; the error is lost on this call.
-                // This matches the behavior of other embedded DB iterators.
+                self.pending_err = Some(e);
             }
         }
 

@@ -108,7 +108,8 @@ recorded or checked.
 
 **`Tree<K, V>`**: `put`, `get`, `contains_key`, `delete` (returns whether the key was present),
 `txn`, `range(start, end)` (half-open; empty if `end <= start`), `range_from(start)`, `len`
-(O(n), see *Gotchas*), `is_empty`.
+(O(n), see *Gotchas*), `is_empty`. A scan that cannot read a page yields that error once,
+after the last entry it could read, and then ends.
 
 **`WriteTxn<K, V>`**: `insert`, `delete`, `commit`. Operations are buffered and applied to
 the tree's state at commit time; a `delete` of a key absent then does nothing. Commit

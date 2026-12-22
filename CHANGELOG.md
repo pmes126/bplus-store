@@ -23,6 +23,14 @@ semver: 1.x releases do not break them.
   merges or leaves the node underfull.
 - **Borrowing into a nearly full internal node panicked.** `push_front` shifted
   one child pointer too many, past the end of the page.
+- **A range scan could hide a read error and look complete.** If reading the
+  next leaf failed (I/O error, damaged page), the iterator dropped the error and
+  ended, as if the range had no more entries. It now yields the error, once,
+  after the last entry it could read, then ends.
+- **Damaged pages were reported as `ApiError::Internal`.** A node page that does
+  not decode, a page with an invalid layout or key format, or a metadata page
+  that fails its checksum now returns `ApiError::Corruption`; `Internal` is
+  left for bugs. An I/O error inside a decode is `ApiError::Io`.
 
 ## [1.0.1] - 2026-12-22
 Bug fixes from an external review of 1.0.0. The API and the on-disk format are
