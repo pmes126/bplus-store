@@ -10,6 +10,10 @@ semver: 1.x releases do not break them.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-22
+Pages and manifest records damaged on disk are reported as corruption. The API
+and the on-disk format are unchanged.
+
 ### Fixed
 - **A page damaged on disk could panic, or be written on top of.** A node page
   with an unknown key format, a key count or key-block length that does not
