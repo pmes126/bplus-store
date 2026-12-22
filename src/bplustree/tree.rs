@@ -798,6 +798,13 @@ where
     /// Splits a leaf node in half and returns both halves plus the first key of the right half.
     fn split_leaf_node(&self, mut leaf_node: NodeView) -> Result<SplitResult<NodeView>, TreeError> {
         if let NodeView::Leaf { .. } = &mut leaf_node {
+            // Each half must keep at least one key: an empty leaf with a
+            // separator equal to its sibling's first key misroutes lookups.
+            if leaf_node.keys_len() < 2 {
+                return Err(TreeError::Invariant(
+                    "cannot split a leaf with fewer than 2 keys",
+                ));
+            }
             let mid = leaf_node.keys_len() / 2;
             let right_node = leaf_node.split_off(mid)?;
             let split_key = right_node.first_key()?;

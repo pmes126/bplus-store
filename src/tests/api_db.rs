@@ -586,6 +586,61 @@ fn create_tree_rejects_orders_below_min_order() {
 }
 
 // ---------------------------------------------------------------------------
+// Overwrites (a leaf reclaims the bytes of replaced values)
+// ---------------------------------------------------------------------------
+
+/// Puts `rounds` values of `val_len` bytes to one key, checking each read.
+fn overwrite_one_key(val_len: usize, rounds: usize) {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Vec<u8>>("t", 64).unwrap();
+    for i in 0..rounds {
+        let v = vec![(i % 251) as u8; val_len];
+        t.put(&7, &v).unwrap();
+        assert_eq!(t.get(&7).unwrap(), Some(v), "after put #{}", i + 1);
+    }
+    assert_eq!(t.len().unwrap(), 1);
+}
+
+#[test]
+fn overwrite_one_key_with_large_values_many_times() {
+    // Used to panic on the 5th put: the arena never reclaimed old values,
+    // and the lone key's leaf was split into an empty leaf.
+    overwrite_one_key(1500, 200);
+}
+
+#[test]
+fn overwrite_one_key_with_small_values_many_times() {
+    // Used to panic after ~1,500 puts.
+    overwrite_one_key(8, 5000);
+}
+
+#[test]
+fn overwrite_many_keys_with_growing_and_shrinking_values() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let t = db.create_tree::<u64, Vec<u8>>("t", 64).unwrap();
+    let sizes = [1usize, 600, 40, 1500, 0, 300];
+    let n = 300u64;
+    for round in 0..sizes.len() * 3 {
+        for key in 0..n {
+            let len = sizes[(round + key as usize) % sizes.len()];
+            t.put(&key, &vec![(round % 251) as u8; len]).unwrap();
+        }
+        for key in 0..n {
+            let len = sizes[(round + key as usize) % sizes.len()];
+            assert_eq!(
+                t.get(&key).unwrap(),
+                Some(vec![(round % 251) as u8; len]),
+                "round {round}, key {key}"
+            );
+        }
+    }
+    let keys: Vec<u64> = t.range_from(&0).unwrap().map(|e| e.unwrap().0).collect();
+    assert_eq!(keys, (0..n).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------------------
 // WriteTxn
 // ---------------------------------------------------------------------------
 
@@ -1442,7 +1497,7 @@ fn writes_after_unclean_shutdown_do_not_overwrite_live_pages() {
             );
         }
         let all: Vec<_> = tree
-            .range(&0, &u64::MAX)
+            .range_from(&0)
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();

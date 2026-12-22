@@ -211,9 +211,13 @@ All pages are `PAGE_SIZE = 4096` bytes.
   checksum u32`.
 - Key block: `[u16 klen | key]...`, packed from the front.
 - Slot directory: one `(val_off u16, val_len u16)` per entry.
-- Value arena: grows down from the end. An update appends the new value and repoints the
-  slot; `compact_values()` reclaims dead bytes.
-- `insert_at`/`replace_at` return `PageFull` rather than let `slots_end` pass `values_hi`.
+- Value arena: grows down from the end. An update no larger than the old value is written
+  in place; a larger one is appended and the slot repointed, leaving the old bytes dead.
+  A split compacts the left page, which still holds the moved values.
+- Before returning `PageFull`, an insert or update runs `compact_values()` (an update
+  first drops its old value), so `PageFull` means the live entries do not fit, never
+  that dead bytes fill the arena. A failed update keeps the old value.
+- A leaf split needs at least 2 keys, so neither half is empty.
 
 ### Internal page
 
