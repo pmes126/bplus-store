@@ -33,11 +33,13 @@ impl DecodeError {
     }
 
     /// Returns the wrapped error.
+    #[must_use]
     pub fn get_ref(&self) -> &(dyn Error + Send + Sync + 'static) {
         &*self.0
     }
 
     /// Returns the wrapped error, consuming `self`.
+    #[must_use]
     pub fn into_inner(self) -> Box<dyn Error + Send + Sync + 'static> {
         self.0
     }
@@ -101,6 +103,10 @@ pub trait KeyCodec: Sized + sealed::Sealed {
     fn encode(&self) -> Vec<u8>;
 
     /// Decode a key from its on-disk representation.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] if `bytes` is not a valid encoding of `Self`.
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 
@@ -114,6 +120,10 @@ pub trait ValueCodec: Sized {
     fn encode(&self) -> Vec<u8>;
 
     /// Decode a value from bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] if `bytes` is not a valid encoding of `Self`.
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError>;
 }
 
@@ -150,40 +160,40 @@ fn buf_decode_value<V, C: BufValueCodec<V>>(bytes: &[u8]) -> Result<V, DecodeErr
 impl KeyCodec for u64 {
     const ENCODING: KeyEncodingId = KeyEncodingId::BeU64;
     fn encode(&self) -> Vec<u8> {
-        buf_encode_key::<u64, BeU64>(self)
+        buf_encode_key::<Self, BeU64>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_key::<u64, BeU64>(bytes)
+        buf_decode_key::<Self, BeU64>(bytes)
     }
 }
 
 impl KeyCodec for i64 {
     const ENCODING: KeyEncodingId = KeyEncodingId::BeI64;
     fn encode(&self) -> Vec<u8> {
-        buf_encode_key::<i64, BeU64>(self)
+        buf_encode_key::<Self, BeU64>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_key::<i64, BeU64>(bytes)
+        buf_decode_key::<Self, BeU64>(bytes)
     }
 }
 
 impl KeyCodec for String {
     const ENCODING: KeyEncodingId = KeyEncodingId::Utf8;
     fn encode(&self) -> Vec<u8> {
-        buf_encode_key::<String, Utf8>(self)
+        buf_encode_key::<Self, Utf8>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_key::<String, Utf8>(bytes)
+        buf_decode_key::<Self, Utf8>(bytes)
     }
 }
 
 impl KeyCodec for Vec<u8> {
     const ENCODING: KeyEncodingId = KeyEncodingId::RawBytes;
     fn encode(&self) -> Vec<u8> {
-        buf_encode_key::<Vec<u8>, RawBuf>(self)
+        buf_encode_key::<Self, RawBuf>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_key::<Vec<u8>, RawBuf>(bytes)
+        buf_decode_key::<Self, RawBuf>(bytes)
     }
 }
 
@@ -193,36 +203,36 @@ impl KeyCodec for Vec<u8> {
 
 impl ValueCodec for Vec<u8> {
     fn encode(&self) -> Vec<u8> {
-        buf_encode_value::<Vec<u8>, RawBuf>(self)
+        buf_encode_value::<Self, RawBuf>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_value::<Vec<u8>, RawBuf>(bytes)
+        buf_decode_value::<Self, RawBuf>(bytes)
     }
 }
 
 impl ValueCodec for String {
     fn encode(&self) -> Vec<u8> {
-        buf_encode_value::<String, Utf8>(self)
+        buf_encode_value::<Self, Utf8>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_value::<String, Utf8>(bytes)
+        buf_decode_value::<Self, Utf8>(bytes)
     }
 }
 
 impl ValueCodec for u64 {
     fn encode(&self) -> Vec<u8> {
-        buf_encode_value::<u64, BeU64>(self)
+        buf_encode_value::<Self, BeU64>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_value::<u64, BeU64>(bytes)
+        buf_decode_value::<Self, BeU64>(bytes)
     }
 }
 
 impl ValueCodec for i64 {
     fn encode(&self) -> Vec<u8> {
-        buf_encode_value::<i64, BeU64>(self)
+        buf_encode_value::<Self, BeU64>(self)
     }
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        buf_decode_value::<i64, BeU64>(bytes)
+        buf_decode_value::<Self, BeU64>(bytes)
     }
 }

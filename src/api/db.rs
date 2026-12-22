@@ -44,6 +44,13 @@ impl Db {
     ///
     /// The directory must already exist. On first open the data file and
     /// manifest are created automatically.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Locked`] if another process has it open,
+    /// [`ApiError::IncompatibleFormat`] if another build wrote it,
+    /// [`ApiError::Corruption`] if the superblock, manifest or a tree fails
+    /// validation, and [`ApiError::Io`] otherwise (e.g. a missing directory).
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, ApiError> {
         let db = database::open::<FilePageStorage, _>(dir)?;
         Ok(Self {
@@ -51,8 +58,14 @@ impl Db {
         })
     }
 
-    /// Creates a new named tree and returns a typed handle. Fails with
-    /// [`ApiError::TreeExists`] if the name is taken.
+    /// Creates a new named tree and returns a typed handle.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeExists`] if the name is taken,
+    /// [`ApiError::InvalidOrder`] if `order` is below [`MIN_ORDER`](crate::api::MIN_ORDER),
+    /// [`ApiError::Poisoned`] after a fatal error (a failed manifest write
+    /// here is one), and [`ApiError::Io`].
     pub fn create_tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         // Trait Delegation: the caller's K/V types must implement KeyCodec/ValueCodec
@@ -66,18 +79,22 @@ impl Db {
         let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
-            tree_gate: open.gate,
+            gate: open.gate,
             database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
         })
     }
 
-    /// Opens an existing named tree from the catalog.
+    /// Opens an existing named tree from the catalog. The value type is not
+    /// recorded, so it cannot be checked.
     ///
-    /// Fails with [`ApiError::IncompatibleKeyType`] if `K` encodes keys
-    /// differently from the type the tree was created with. The value type is
-    /// not recorded, so it cannot be checked.
+    /// # Errors
+    ///
+    /// [`ApiError::TreeNotFound`] if no tree has this name,
+    /// [`ApiError::IncompatibleKeyType`] if `K` encodes keys differently from
+    /// the type the tree was created with, [`ApiError::Corruption`] if its
+    /// metadata is unreadable, and [`ApiError::Poisoned`] after a fatal error.
     pub fn open_tree<K, V>(&self, name: &str) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
@@ -92,7 +109,7 @@ impl Db {
         let open = self.database.open_tree(&tree_meta)?;
         Ok(Tree {
             inner: open.tree,
-            tree_gate: open.gate,
+            gate: open.gate,
             database: Arc::clone(&self.database),
             _k: PhantomData,
             _v: PhantomData,
@@ -100,9 +117,13 @@ impl Db {
     }
 
     /// Opens an existing tree, or creates one with the given `order` if no
-    /// tree has this name. Any other error from opening (e.g. an incompatible
-    /// key type, corruption) is returned; it never creates a tree in place of
-    /// one that exists.
+    /// tree has this name. It never creates a tree in place of one that exists.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open_tree`](Self::open_tree) other than
+    /// [`ApiError::TreeNotFound`], and those of
+    /// [`create_tree`](Self::create_tree).
     pub fn tree<K, V>(&self, name: &str, order: u64) -> Result<Tree<K, V>, ApiError>
     where
         K: KeyCodec,
@@ -111,8 +132,8 @@ impl Db {
         loop {
             match self.open_tree(name) {
                 Err(ApiError::TreeNotFound(_)) => match self.create_tree(name, order) {
-                    // Created by another thread since the open: open it.
-                    Err(ApiError::TreeExists(_)) => continue,
+                    // Created by another thread since the open: loop to open it.
+                    Err(ApiError::TreeExists(_)) => {}
                     created => return created,
                 },
                 opened => return opened,
@@ -124,12 +145,18 @@ impl Db {
     ///
     /// The change is recorded durably in the manifest log. After this call,
     /// [`open_tree`](Self::open_tree) with `old_name` will fail and `new_name`
-    /// must be used instead. Fails with [`ApiError::TreeExists`] if another
-    /// tree is named `new_name`; renaming a tree to its own name does nothing.
+    /// must be used instead. Renaming a tree to its own name does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeNotFound`] if no tree is named `old_name`,
+    /// [`ApiError::TreeExists`] if another tree is named `new_name`, and
+    /// [`ApiError::Poisoned`] after a fatal error (a failed manifest write
+    /// here is one).
     pub fn rename_tree(&self, old_name: &str, new_name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(old_name)?;
         self.database
-            .rename_tree(&meta.id, new_name)
+            .rename_tree(meta.id, new_name)
             .map_err(|e| with_tree_name(e, old_name))
     }
 
@@ -150,19 +177,28 @@ impl Db {
     ///
     /// The deletion is recorded durably in the manifest log. After this call,
     /// [`open_tree`](Self::open_tree) with `name` will fail.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeNotFound`] if no tree has this name,
+    /// [`ApiError::Corruption`] if its metadata is unreadable (its pages cannot
+    /// be found, so nothing is changed), [`ApiError::Poisoned`] after a fatal
+    /// error (a failed manifest write here is one), and [`ApiError::Io`].
     pub fn drop_tree(&self, name: &str) -> Result<(), ApiError> {
         let meta = self.database.tree_meta_by_name(name)?;
         self.database
-            .drop_tree(&meta.id)
+            .drop_tree(meta.id)
             .map_err(|e| with_tree_name(e, name))
     }
 
     /// Returns the names of all trees currently in the catalog.
+    #[must_use]
     pub fn list_trees(&self) -> Vec<String> {
         self.database.list_trees()
     }
 
     /// Returns the on-disk format version read from the superblock.
+    #[must_use]
     pub fn format_version(&self) -> u32 {
         self.database.format_version()
     }
@@ -175,10 +211,12 @@ impl Db {
     /// Dropping the last handle does the same but can only log a snapshot
     /// error.
     ///
-    /// If other handles ([`Tree`]s) are still alive this returns
-    /// [`ApiError::InUse`]: the database stays open, and closes when the last
-    /// of them is dropped. If the database is poisoned it closes without the
-    /// snapshot and returns [`ApiError::Poisoned`].
+    /// # Errors
+    ///
+    /// [`ApiError::InUse`] if other handles ([`Tree`]s) are still alive: the
+    /// database stays open, and closes when the last of them is dropped.
+    /// [`ApiError::Poisoned`] if it is poisoned: it closes without the
+    /// snapshot. [`ApiError::Io`] if writing the snapshot fails.
     pub fn close(self) -> Result<(), ApiError> {
         match Arc::try_unwrap(self.database) {
             Ok(database) => {
@@ -242,7 +280,7 @@ where
     /// exists, and is poisoned through it after a fatal error.
     database: Arc<Database<FilePageStorage>>,
     /// Shared by every handle to this tree; closed by `Db::drop_tree`.
-    tree_gate: Arc<WriteGate>,
+    gate: Arc<WriteGate>,
     _k: PhantomData<fn() -> K>,
     _v: PhantomData<fn() -> V>,
 }
@@ -256,13 +294,13 @@ where
     /// until the write has committed. Fails once the tree is dropped.
     fn begin_write(&self) -> Result<WriteGuard<'_>, ApiError> {
         self.database.check_poisoned()?;
-        self.tree_gate.enter().map_err(|_| self.closed_error())
+        self.gate.enter().map_err(|_| self.closed_error())
     }
 
     /// Fails if the database is poisoned or the tree has been dropped.
     fn check_open(&self) -> Result<(), ApiError> {
         self.database.check_poisoned()?;
-        if self.tree_gate.is_closed() {
+        if self.gate.is_closed() {
             return Err(self.closed_error());
         }
         Ok(())
@@ -294,6 +332,15 @@ where
     }
 
     /// Inserts or replaces the value for `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::KeyTooLarge`] or [`ApiError::EntryTooLarge`] (nothing is
+    /// written), and
+    /// [`ApiError::TxnAborted`] if concurrent commits on this tree exhaust the
+    /// retries; [`ApiError::Poisoned`] after a fatal error, including a failed
+    /// sync of this commit; [`ApiError::TreeDropped`] after `drop_tree`;
+    /// [`ApiError::Corruption`] or [`ApiError::Io`] reading the tree.
     pub fn put(&self, key: &K, value: &V) -> Result<(), ApiError> {
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
@@ -302,6 +349,13 @@ where
     }
 
     /// Returns the value for `key`, or `None` if the key is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Decode`] if the stored value does not decode as `V`, and
+    /// [`ApiError::TreeDropped`] after `drop_tree`, [`ApiError::Poisoned`] after
+    /// a fatal error, [`ApiError::Corruption`] if a page fails validation, and
+    /// [`ApiError::Io`] on a read failure.
     pub fn get(&self, key: &K) -> Result<Option<V>, ApiError> {
         self.check_open()?;
         let kb = key.encode();
@@ -312,6 +366,12 @@ where
     }
 
     /// Returns `true` if `key` exists in the tree, without decoding the value.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeDropped`] after `drop_tree`, [`ApiError::Poisoned`] after
+    /// a fatal error, [`ApiError::Corruption`] if a page fails validation, and
+    /// [`ApiError::Io`] on a read failure.
     pub fn contains_key(&self, key: &K) -> Result<bool, ApiError> {
         self.check_open()?;
         let kb = key.encode();
@@ -320,6 +380,13 @@ where
 
     /// Deletes the value for `key`. Returns whether the key was present; deleting
     /// an absent key is not an error and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TxnAborted`] if concurrent commits on this tree exhaust the
+    /// retries; [`ApiError::Poisoned`] after a fatal error, including a failed
+    /// sync of this commit; [`ApiError::TreeDropped`] after `drop_tree`;
+    /// [`ApiError::Corruption`] or [`ApiError::Io`] reading the tree.
     pub fn delete(&self, key: &K) -> Result<bool, ApiError> {
         let _write = self.begin_write()?;
         let mut txn = WriteTransaction::new(self.inner.clone());
@@ -328,6 +395,7 @@ where
     }
 
     /// Starts a batched write transaction.
+    #[must_use]
     pub fn txn(&self) -> WriteTxn<'_, K, V> {
         WriteTxn {
             inner: WriteTransaction::new(self.inner.clone()),
@@ -337,6 +405,13 @@ where
 
     /// Returns a forward range iterator from `start` (inclusive) to `end`
     /// (exclusive).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeDropped`] after `drop_tree`, [`ApiError::Poisoned`] after
+    /// a fatal error, [`ApiError::Corruption`] if a page fails validation, and
+    /// [`ApiError::Io`] on a read failure.
+    /// Later read errors come from the iterator, which then ends.
     pub fn range(&self, start: &K, end: &K) -> Result<RangeIter<'_, K, V>, ApiError> {
         self.check_open()?;
         let start_bytes = start.encode();
@@ -351,6 +426,10 @@ where
 
     /// Returns a forward range iterator from `start` (inclusive) to the end
     /// of the tree.
+    ///
+    /// # Errors
+    ///
+    /// As [`range`](Self::range).
     pub fn range_from(&self, start: &K) -> Result<RangeIter<'_, K, V>, ApiError> {
         self.check_open()?;
         let start_bytes = start.encode();
@@ -367,6 +446,12 @@ where
     /// The count is not stored: this walks the tree and sums the key counts of
     /// its leaves, reading every node once (O(n), no entry is decoded). The
     /// result is exact for one version, the one a scan started now would see.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeDropped`] after `drop_tree`, [`ApiError::Poisoned`] after
+    /// a fatal error, [`ApiError::Corruption`] if a page fails validation, and
+    /// [`ApiError::Io`] on a read failure.
     pub fn len(&self) -> Result<u64, ApiError> {
         self.check_open()?;
         Ok(self.inner.count_entries()?)
@@ -374,6 +459,12 @@ where
 
     /// Returns `true` if the tree's latest committed version has no entries.
     /// Reads about one node per level, not the whole tree.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::TreeDropped`] after `drop_tree`, [`ApiError::Poisoned`] after
+    /// a fatal error, [`ApiError::Corruption`] if a page fails validation, and
+    /// [`ApiError::Io`] on a read failure.
     pub fn is_empty(&self) -> Result<bool, ApiError> {
         self.check_open()?;
         Ok(self.inner.is_empty()?)
@@ -383,6 +474,7 @@ where
     /// benchmarks only.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
+    #[must_use]
     pub fn height(&self) -> u64 {
         self.inner.get_height()
     }
@@ -402,7 +494,7 @@ where
     tree: &'t Tree<K, V>,
 }
 
-impl<'t, K, V> WriteTxn<'t, K, V>
+impl<K, V> WriteTxn<'_, K, V>
 where
     K: KeyCodec,
     V: ValueCodec,
@@ -418,8 +510,16 @@ where
         self.inner.delete(key.encode());
     }
 
-    /// Commits all staged operations. Returns `Err(ApiError::TxnAborted)` if
-    /// the retry budget is exhausted.
+    /// Commits all staged operations atomically.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::KeyTooLarge`] or [`ApiError::EntryTooLarge`] for a staged
+    /// insert (nothing is written), and
+    /// [`ApiError::TxnAborted`] if concurrent commits on this tree exhaust the
+    /// retries; [`ApiError::Poisoned`] after a fatal error, including a failed
+    /// sync of this commit; [`ApiError::TreeDropped`] after `drop_tree`;
+    /// [`ApiError::Corruption`] or [`ApiError::Io`] reading the tree.
     pub fn commit(self) -> Result<(), ApiError> {
         let _write = self.tree.begin_write()?;
         self.tree.commit(self.inner).map(|_| ())
@@ -456,7 +556,7 @@ where
     _v: PhantomData<fn() -> V>,
 }
 
-impl<'t, K, V> Iterator for RangeIter<'t, K, V>
+impl<K, V> Iterator for RangeIter<'_, K, V>
 where
     K: KeyCodec,
     V: ValueCodec,

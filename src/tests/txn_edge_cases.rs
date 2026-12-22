@@ -1,4 +1,4 @@
-//! Edge-case tests for WriteTransaction: mixed ops, overwrites, retry exhaustion.
+//! Edge-case tests for `WriteTransaction`: mixed ops, overwrites, retry exhaustion.
 
 use crate::bplustree::transaction::WriteTransaction;
 use crate::tests::common;
@@ -9,7 +9,7 @@ fn k(i: u64) -> [u8; 8] {
 }
 
 fn v_bytes(i: u64) -> Vec<u8> {
-    format!("value_{}", i).into_bytes()
+    format!("value_{i}").into_bytes()
 }
 
 // ---------------------------------------------------------------------------

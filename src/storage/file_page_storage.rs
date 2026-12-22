@@ -153,7 +153,7 @@ impl FilePageStorage {
 impl Drop for FilePageStorage {
     fn drop(&mut self) {
         if let Err(e) = self.close() {
-            eprintln!("Error closing PageStore: {}", e);
+            eprintln!("Error closing PageStore: {e}");
         }
     }
 }
@@ -173,7 +173,7 @@ impl PageStorage for FilePageStorage {
         Ok(Self {
             file: Arc::new(file),
             freed_pages: Mutex::new(Vec::new()),
-            next_page_id: AtomicU64::new(INITIAL_PAGE_ID as u64),
+            next_page_id: AtomicU64::new(u64::from(INITIAL_PAGE_ID)),
             flush_state: Mutex::new(FlushState::default()),
             flush_done: Condvar::new(),
             #[cfg(test)]
@@ -204,11 +204,9 @@ impl PageStorage for FilePageStorage {
 
     fn allocate_page(&self) -> Result<u64, std::io::Error> {
         let mut freed = self.freed_pages.lock().unwrap();
-        if let Some(page_id) = freed.pop() {
-            Ok(page_id)
-        } else {
-            Ok(self.next_page_id.fetch_add(1, Ordering::SeqCst))
-        }
+        Ok(freed
+            .pop()
+            .unwrap_or_else(|| self.next_page_id.fetch_add(1, Ordering::SeqCst)))
     }
 
     fn free_page(&self, page_id: u64) -> Result<(), std::io::Error> {

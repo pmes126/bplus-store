@@ -116,7 +116,7 @@ mod tests {
         let guard = gate.enter().unwrap();
         let closed = Arc::new(AtomicBool::new(false));
 
-        let closer = {
+        let close_thread = {
             let (gate, closed) = (Arc::clone(&gate), Arc::clone(&closed));
             std::thread::spawn(move || {
                 gate.close();
@@ -140,7 +140,7 @@ mod tests {
         );
 
         drop(guard);
-        closer.join().unwrap();
+        close_thread.join().unwrap();
         assert!(closed.load(Ordering::SeqCst));
     }
 

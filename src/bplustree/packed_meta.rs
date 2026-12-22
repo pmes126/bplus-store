@@ -52,36 +52,38 @@ impl PackedMeta {
     pub fn new(root_node_id: NodeId, height: u64, txn_id: u64) -> Self {
         debug_assert!(height <= HEIGHT_MAX, "height {height} exceeds {HEIGHT_MAX}");
         debug_assert!(txn_id <= TXN_MAX, "txn_id {txn_id} exceeds {TXN_MAX}");
-        let w = (root_node_id as u128)
-            | (((height & HEIGHT_MASK) as u128) << HEIGHT_SHIFT)
-            | (((txn_id & TXN_MAX) as u128) << TXN_SHIFT);
-        PackedMeta(w)
+        let w = u128::from(root_node_id)
+            | (u128::from(height & HEIGHT_MASK) << HEIGHT_SHIFT)
+            | (u128::from(txn_id & TXN_MAX) << TXN_SHIFT);
+        Self(w)
     }
 
     /// Reinterprets a raw word (e.g. just loaded from the atomic) as a `PackedMeta`.
     #[inline]
-    pub fn from_raw(word: u128) -> Self {
-        PackedMeta(word)
+    pub const fn from_raw(word: u128) -> Self {
+        Self(word)
     }
 
     /// The raw 128-bit word, to store into the atomic.
     #[inline]
-    pub fn to_raw(self) -> u128 {
+    pub const fn to_raw(self) -> u128 {
         self.0
     }
 
     #[inline]
-    pub fn root_node_id(self) -> NodeId {
+    // The low 64 bits hold the root id; truncation is the extraction.
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn root_node_id(self) -> NodeId {
         self.0 as u64
     }
 
     #[inline]
-    pub fn height(self) -> u64 {
+    pub const fn height(self) -> u64 {
         ((self.0 >> HEIGHT_SHIFT) as u64) & HEIGHT_MASK
     }
 
     #[inline]
-    pub fn txn_id(self) -> u64 {
+    pub const fn txn_id(self) -> u64 {
         ((self.0 >> TXN_SHIFT) as u64) & TXN_MAX
     }
 }
@@ -149,13 +151,13 @@ mod tests {
 
         // height at max, everything else zero: only bits [64..72) set.
         let h = PackedMeta::new(0, HEIGHT_MAX, 0);
-        assert_eq!(h.to_raw(), (HEIGHT_MASK as u128) << HEIGHT_SHIFT);
+        assert_eq!(h.to_raw(), u128::from(HEIGHT_MASK) << HEIGHT_SHIFT);
         assert_eq!(h.height(), HEIGHT_MAX);
         assert_eq!(h.txn_id(), 0);
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "exceeds")]
     fn debug_rejects_out_of_range_height() {
         // height 256 does not fit in 8 bits.
         let _ = PackedMeta::new(1, HEIGHT_MAX + 1, 0);

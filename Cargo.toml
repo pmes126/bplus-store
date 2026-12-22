@@ -71,9 +71,17 @@ harness = false
 name = "bench_durable_writers"
 harness = false
 
-[workspace.lints.clippy]
-pedantic = "warn"
-nursery = "warn"
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# Manifest record variants are named after what they do to a tree.
+enum_variant_names = "allow"
+# `pub(crate)` inside crate-private modules is deliberate: it keeps an item
+# internal even if its module is made public later (the 1.0 API surface).
+redundant_pub_crate = "allow"
+# Lock guards here are held on purpose: across a check and the update it
+# guards (metadata order, unique tree names), or into a condvar wait.
+significant_drop_tightening = "allow"
 
 [package.metadata.docs.rs]
 all-features = true

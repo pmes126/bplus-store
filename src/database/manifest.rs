@@ -63,7 +63,7 @@ impl ManifestRec {
     /// Encodes this record into the given writer.
     pub fn encode(&self, mut w: impl Write) -> io::Result<()> {
         match self {
-            ManifestRec::CreateTree {
+            Self::CreateTree {
                 seq,
                 id,
                 name,
@@ -86,8 +86,8 @@ impl ManifestRec {
                 payload.extend_from_slice(&meta_a.to_le_bytes());
                 payload.extend_from_slice(&meta_b.to_le_bytes());
                 payload.extend_from_slice(&(*key_encoding as u64).to_le_bytes());
-                payload.extend_from_slice(&(key_format.id() as u64).to_le_bytes());
-                payload.extend_from_slice(&(*encoding_version as u64).to_le_bytes());
+                payload.extend_from_slice(&u64::from(key_format.id()).to_le_bytes());
+                payload.extend_from_slice(&u64::from(*encoding_version).to_le_bytes());
                 payload.extend_from_slice(&order.to_le_bytes());
                 payload.extend_from_slice(&root_id.to_le_bytes());
                 payload.extend_from_slice(&height.to_le_bytes());
@@ -95,7 +95,7 @@ impl ManifestRec {
 
                 write_len_prefixed_payload(&mut w, &payload)
             }
-            ManifestRec::DeleteTree { seq, id } => {
+            Self::DeleteTree { seq, id } => {
                 w.write_all(&[TAG_DELETE_TREE])?;
 
                 let mut payload = Vec::new();
@@ -103,7 +103,7 @@ impl ManifestRec {
                 payload.extend_from_slice(&id.to_le_bytes());
                 write_len_prefixed_payload(&mut w, &payload)
             }
-            ManifestRec::RenameTree { seq, id, new_name } => {
+            Self::RenameTree { seq, id, new_name } => {
                 w.write_all(&[TAG_RENAME_TREE])?;
 
                 let mut payload = Vec::new();
@@ -134,16 +134,23 @@ impl ManifestRec {
                 let key_encoding = KeyEncodingId::try_from(read_u64(&mut cur)?).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid key encoding id")
                 })?;
-                let key_format_id = read_u64(&mut cur)? as u16;
-                let encoding_version = read_u64(&mut cur)? as u16;
+                let invalid = |what: &str| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid {what}"))
+                };
+                let key_format_id =
+                    u8::try_from(read_u64(&mut cur)?).map_err(|_| invalid("key format id"))?;
+                let encoding_version =
+                    u16::try_from(read_u64(&mut cur)?).map_err(|_| invalid("encoding version"))?;
                 let order = read_u64(&mut cur)?;
                 let root_id = read_u64(&mut cur)?;
                 let height = read_u64(&mut cur)?;
                 let size = read_u64(&mut cur)?;
-                let key_format = KeyFormat::from_id(key_format_id as u8).ok_or(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unknown key format id: {}", key_format_id),
-                ))?;
+                let key_format = KeyFormat::from_id(key_format_id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown key format id: {key_format_id}"),
+                    )
+                })?;
 
                 Ok(Self::CreateTree {
                     seq,
@@ -173,7 +180,7 @@ impl ManifestRec {
             }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unknown manifest tag: {}", other),
+                format!("unknown manifest tag: {other}"),
             )),
         }
     }

@@ -77,7 +77,7 @@ pub enum ApiError {
     #[error("database poisoned: {0}")]
     Poisoned(String),
     /// The key is longer than the tree accepts
-    /// ([`MAX_KEY_LEN`](crate::api::MAX_KEY_LEN)); no write was made.
+    /// ([`MAX_KEY_LEN`]); no write was made.
     #[error("key too large: {len} bytes exceeds max {max} bytes")]
     KeyTooLarge {
         /// Length of the rejected key in bytes.
@@ -96,7 +96,7 @@ pub enum ApiError {
         max: usize,
     },
     /// `create_tree` was given an order below
-    /// [`MIN_ORDER`](crate::api::MIN_ORDER).
+    /// [`MIN_ORDER`].
     #[error("invalid tree order {order}: must be at least {min}")]
     InvalidOrder {
         /// The order requested.
@@ -110,15 +110,15 @@ impl From<crate::database::DatabaseError> for ApiError {
     fn from(e: crate::database::DatabaseError) -> Self {
         use crate::database::DatabaseError as E;
         match e {
-            E::Io(e) => ApiError::Io(e),
+            E::Io(e) => Self::Io(e),
             E::Storage(e) => e.into(),
-            E::TreeNotFound(name) => ApiError::TreeNotFound(name),
-            E::TreeExists(name) => ApiError::TreeExists(name),
-            E::IncompatibleFormat(msg) => ApiError::IncompatibleFormat(msg),
-            E::Locked => ApiError::Locked,
-            E::Corruption(msg) => ApiError::Corruption(msg),
-            E::Poisoned(cause) => ApiError::Poisoned(cause),
-            E::InvalidOrder { order, min } => ApiError::InvalidOrder { order, min },
+            E::TreeNotFound(name) => Self::TreeNotFound(name),
+            E::TreeExists(name) => Self::TreeExists(name),
+            E::IncompatibleFormat(msg) => Self::IncompatibleFormat(msg),
+            E::Locked => Self::Locked,
+            E::Corruption(msg) => Self::Corruption(msg),
+            E::Poisoned(cause) => Self::Poisoned(cause),
+            E::InvalidOrder { order, min } => Self::InvalidOrder { order, min },
         }
     }
 }
@@ -128,7 +128,7 @@ impl From<crate::bplustree::tree::TreeError> for ApiError {
         use crate::bplustree::tree::TreeError as E;
         use crate::storage::metadata_manager::MetadataError;
         match e {
-            E::KeyTooLarge { key_len, max_len } => ApiError::KeyTooLarge {
+            E::KeyTooLarge { key_len, max_len } => Self::KeyTooLarge {
                 len: key_len,
                 max: max_len,
             },
@@ -136,16 +136,16 @@ impl From<crate::bplustree::tree::TreeError> for ApiError {
                 key_len,
                 val_len,
                 max_len,
-            } => ApiError::EntryTooLarge {
+            } => Self::EntryTooLarge {
                 len: key_len + val_len,
                 max: max_len,
             },
             E::Storage(e) => e.into(),
             E::Commit(e) => e.into(),
-            E::Metadata(MetadataError::Io(e)) => ApiError::Io(e),
+            E::Metadata(MetadataError::Io(e)) => Self::Io(e),
             // A metadata page that fails its checksum or cannot be read as one.
             e @ E::Metadata(MetadataError::ChecksumMismatch | MetadataError::Corrupt(_)) => {
-                ApiError::Corruption(e.to_string())
+                Self::Corruption(e.to_string())
             }
             // A node page whose header or layout does not hold together.
             e @ E::NodeView(
@@ -153,9 +153,9 @@ impl From<crate::bplustree::tree::TreeError> for ApiError {
                 | crate::bplustree::node_view::NodeViewError::Page(
                     crate::page::PageError::CorruptedData { .. },
                 ),
-            ) => ApiError::Corruption(e.to_string()),
+            ) => Self::Corruption(e.to_string()),
             e @ (E::BadInput(_) | E::Invariant(_) | E::NodeNotFound(_) | E::NodeView(_)) => {
-                ApiError::Internal(e.to_string())
+                Self::Internal(e.to_string())
             }
         }
     }
@@ -165,7 +165,7 @@ impl From<crate::bplustree::tree::CommitError> for ApiError {
     fn from(e: crate::bplustree::tree::CommitError) -> Self {
         match e {
             crate::bplustree::tree::CommitError::Storage(e) => e.into(),
-            e => ApiError::Internal(e.to_string()),
+            e => Self::Internal(e.to_string()),
         }
     }
 }
@@ -175,13 +175,13 @@ impl From<crate::storage::StorageError> for ApiError {
         use crate::codec::CodecError as C;
         use crate::storage::StorageError as S;
         match e {
-            S::Io(e) | S::Codec(C::Io { source: e }) => ApiError::Io(e),
+            S::Io(e) | S::Codec(C::Io { source: e }) => Self::Io(e),
             // A page read from disk that does not decode as a node: damage,
             // not a bug (encoding failures stay `Internal`).
             e @ S::Codec(C::DecodeFailure { .. } | C::Truncated {} | C::FromSliceError { .. }) => {
-                ApiError::Corruption(e.to_string())
+                Self::Corruption(e.to_string())
             }
-            e => ApiError::Internal(e.to_string()),
+            e => Self::Internal(e.to_string()),
         }
     }
 }

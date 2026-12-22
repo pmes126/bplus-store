@@ -41,6 +41,13 @@ bit only in databases that use it.
 
 ### Any 1.x release (no format change)
 
+- [ ] **Key offsets computed once per cached node.** `RawFormat::seek` rebuilds
+  the offset table of the whole key block on every search (one pass, with a
+  checked `u16` conversion per key), then binary-searches it, so an in-page
+  search is O(n). Cached nodes never change, so the table could be built once
+  when a page is decoded into the cache and reused by every search on it;
+  memory cost about 2 bytes per key. Measure with `bench_insert` and a
+  point-lookup benchmark before and after.
 - [ ] **Backward-compatibility test against real 1.0 databases.** The golden
   tests check what the current code writes; nothing yet checks that the
   current code still reads what 1.0 wrote: pages with stale bytes left by
@@ -53,9 +60,6 @@ bit only in databases that use it.
 - [ ] **Failpoints inside the commit path**, between the node-page flush, the
   metadata write, and the final flush. The only failpoint,
   `tree::commit::try_commit_failure`, fires before anything is written.
-- [ ] **Stricter Clippy lints.** `[workspace.lints.clippy]` (pedantic, nursery)
-  has no effect: the crate is not a workspace member, and there is no `[lints]`
-  table. Either move it to `[lints.clippy]` and fix the warnings, or remove it.
 - [ ] **Crash harness**: crash at every failpoint, reopen, and verify the last
   committed state with no partial commits.
 - [ ] **Loom model of pin versus reclaim** (`storage/epoch.rs`). The stress test

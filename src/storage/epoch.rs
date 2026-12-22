@@ -273,7 +273,7 @@ impl EpochManager {
 
 impl Default for EpochManager {
     fn default() -> Self {
-        EpochManager::new()
+        Self::new()
     }
 }
 
@@ -294,7 +294,7 @@ pub struct ReaderGuard<'a> {
 impl ReaderGuard<'_> {
     /// Returns the epoch this guard is pinned to.
     #[cfg(test)]
-    pub fn epoch(&self) -> Epoch {
+    pub const fn epoch(&self) -> Epoch {
         self.epoch
     }
 }
@@ -321,7 +321,7 @@ mod tests {
             mgr.advance();
         }
 
-        for epoch in epochs[0..iterations - 1].iter() {
+        for epoch in &epochs[0..iterations - 1] {
             let reclaim_id = *epoch;
             mgr.add_reclaim_candidate(*epoch, reclaim_id);
         }
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn slots_grow_past_one_chunk_and_are_reused() {
         let mgr = EpochManager::new_shared();
-        let guards: Vec<_> = (0..3 * CHUNK_SLOTS + 1).map(|_| mgr.pin()).collect();
+        let guards: Vec<_> = (0..=3 * CHUNK_SLOTS).map(|_| mgr.pin()).collect();
         assert_eq!(mgr.allocated.load(Ordering::SeqCst), 4);
         assert_eq!(mgr.pinned_epochs().len(), guards.len());
         mgr.advance();

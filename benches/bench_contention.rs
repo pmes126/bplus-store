@@ -45,7 +45,7 @@ fn bench_concurrent_writers(c: &mut Criterion) {
                                     loop {
                                         match tree.put(&(base + i), &value) {
                                             Ok(()) => break,
-                                            Err(ApiError::TxnAborted) => continue,
+                                            Err(ApiError::TxnAborted) => {} // retry
                                             Err(e) => panic!("put failed: {e}"),
                                         }
                                     }

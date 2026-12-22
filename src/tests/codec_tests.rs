@@ -174,5 +174,5 @@ fn bytes_value_roundtrip() {
 // ---------------------------------------------------------------------------
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    crate::page::hex(bytes)
 }

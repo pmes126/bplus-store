@@ -12,7 +12,7 @@ fn k(i: u64) -> [u8; 8] {
 }
 
 fn v_str(i: u64) -> String {
-    format!("value_{}", i)
+    format!("value_{i}")
 }
 
 fn v_bytes(i: u64) -> Vec<u8> {
@@ -257,8 +257,8 @@ fn range_string_keys() {
     let tree = make_tree(&dir, order).expect("create tree");
     let mut root_id = tree.get_root_id();
 
-    let keys: Vec<String> = (0..50).map(|i| format!("key_{:04}", i)).collect();
-    let vals: Vec<String> = (0..50).map(|i| format!("val_{}", i)).collect();
+    let keys: Vec<String> = (0..50).map(|i| format!("key_{i:04}")).collect();
+    let vals: Vec<String> = (0..50).map(|i| format!("val_{i}")).collect();
 
     for (key, val) in keys.iter().zip(vals.iter()) {
         let res = tree

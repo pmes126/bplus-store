@@ -1,4 +1,4 @@
-//! Edge-case tests for BPlusTree / SharedBPlusTree operations:
+//! Edge-case tests for `BPlusTree` / `SharedBPlusTree` operations:
 //! empty tree, non-existent keys, overwrites, boundary keys.
 
 use crate::bplustree::tree::{BaseVersion, MAX_ENTRY_PAYLOAD, StagedMetadata, TreeError};
@@ -10,7 +10,7 @@ fn k(i: u64) -> [u8; 8] {
 }
 
 fn v_bytes(i: u64) -> Vec<u8> {
-    format!("value_{}", i).into_bytes()
+    format!("value_{i}").into_bytes()
 }
 
 // ---------------------------------------------------------------------------

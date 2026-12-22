@@ -114,7 +114,7 @@ where
     S: NodeStorage + HasEpoch + Send + Sync + 'static,
     P: PageStorage + Send + Sync + 'static,
 {
-    WriteTransaction::new(tree.clone())
+    WriteTransaction::new(tree)
 }
 
 // ---------------------------------------------------------------------------

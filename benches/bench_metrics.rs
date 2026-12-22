@@ -13,6 +13,9 @@
 //!
 //! Run via: `just bench-metrics` or `cargo bench --bench bench_metrics`
 
+// Sizes and timings are reported as f64 ratios; precision past 2^52 does not matter.
+#![allow(clippy::cast_precision_loss)]
+
 use bplus_store::api::Db;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +33,7 @@ fn bench_tempdir() -> TempDir {
 fn dir_size(path: &std::path::Path) -> u64 {
     std::fs::read_dir(path)
         .unwrap()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter_map(|e| e.metadata().ok().map(|m| m.len()))
         .sum()
 }
@@ -77,8 +80,8 @@ impl WriteMetrics {
             "  raw data:         {:.1} KB",
             self.data_bytes as f64 / 1024.0
         );
-        println!("  space amp:        {:.2}x", space_amp);
-        println!("  bytes/entry:      {:.1}", bpe);
+        println!("  space amp:        {space_amp:.2}x");
+        println!("  bytes/entry:      {bpe:.1}");
         println!("  space overhead:   {:.1}%", (space_amp - 1.0) * 100.0);
         println!(
             "  throughput:       {:.0} ops/sec",
@@ -345,7 +348,7 @@ fn measure_delete() {
     println!("  disk after:       {:.1} KB", disk_after as f64 / 1024.0);
     println!(
         "  disk delta:       {:.1} KB",
-        (disk_after as i64 - disk_before as i64) as f64 / 1024.0
+        (disk_after as f64 - disk_before as f64) / 1024.0
     );
     println!(
         "  throughput:       {:.0} ops/sec",
@@ -363,7 +366,7 @@ fn measure_delete() {
 
 fn measure_concurrent_insert() {
     let num_threads = 4usize;
-    let per_thread = (N as usize) / num_threads;
+    let per_thread = usize::try_from(N).unwrap() / num_threads;
 
     let dir = bench_tempdir();
     let db = Arc::new(Db::open(dir.path()).unwrap());

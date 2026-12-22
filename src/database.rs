@@ -146,7 +146,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         }
         let mut manifest = self.manifest.lock().unwrap();
         self.check_name_free(name)?;
-        let id = self.alloc_tree_id(name);
+        let id = Self::alloc_tree_id(name);
 
         // Allocate metadata page slots via the raw page storage.
         let meta_a = self.meta_storage.as_ref().allocate_page()?;
@@ -348,10 +348,9 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     /// Fails with [`DatabaseError::Poisoned`], carrying the first cause, if the
     /// database has been poisoned.
     pub fn check_poisoned(&self) -> Result<(), DatabaseError> {
-        match self.poisoned.get() {
-            Some(cause) => Err(DatabaseError::Poisoned(cause.clone())),
-            None => Ok(()),
-        }
+        self.poisoned
+            .get()
+            .map_or(Ok(()), |cause| Err(DatabaseError::Poisoned(cause.clone())))
     }
 
     /// Writes the current freelist and next-page-id to a snapshot file.
@@ -383,7 +382,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     }
 
     /// Returns the on-disk format version read from the superblock.
-    pub fn format_version(&self) -> u32 {
+    pub const fn format_version(&self) -> u32 {
         self.format_version
     }
 
@@ -474,12 +473,12 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     ///
     /// Fails with [`DatabaseError::TreeExists`] if another tree is named
     /// `new_name`; renaming a tree to its own name does nothing.
-    pub fn rename_tree(&self, id: &TreeId, new_name: &str) -> Result<(), DatabaseError> {
+    pub fn rename_tree(&self, id: TreeId, new_name: &str) -> Result<(), DatabaseError> {
         self.check_poisoned()?;
         let mut manifest = self.manifest.lock().unwrap();
         {
             let cat = self.catalog.read().unwrap();
-            let Some(meta) = cat.metas.get(id) else {
+            let Some(meta) = cat.metas.get(&id) else {
                 return Err(DatabaseError::TreeNotFound(format!("id {id}")));
             };
             if meta.name == new_name {
@@ -491,7 +490,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             &mut manifest,
             ManifestRec::RenameTree {
                 seq: 0,
-                id: *id,
+                id,
                 new_name: new_name.to_string(),
             },
         )?;
@@ -499,7 +498,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         let mut cat = self.catalog.write().unwrap();
         cat.replay_record(&ManifestRec::RenameTree {
             seq,
-            id: *id,
+            id,
             new_name: new_name.to_string(),
         });
         Ok(())
@@ -516,12 +515,12 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     /// 4. Retire its node pages through the epoch manager, like pages replaced
     ///    by a commit, so an iterator still open on the tree finishes safely.
     /// 5. Free its two metadata pages, which no reader uses.
-    pub fn drop_tree(&self, id: &TreeId) -> Result<(), DatabaseError> {
+    pub fn drop_tree(&self, id: TreeId) -> Result<(), DatabaseError> {
         self.check_poisoned()?;
         let tree_meta = {
             let cat = self.catalog.read().unwrap();
             cat.metas
-                .get(id)
+                .get(&id)
                 .cloned()
                 .ok_or_else(|| DatabaseError::TreeNotFound(format!("id {id}")))?
         };
@@ -547,7 +546,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
             .open_trees
             .lock()
             .unwrap()
-            .get(id)
+            .get(&id)
             .map(|open| Arc::clone(&open.gate));
         if let Some(gate) = gate {
             gate.close();
@@ -556,16 +555,15 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
         // Held until the catalog drops the name, so a create of the same name
         // cannot see it taken after the record is durable.
         let mut manifest = self.manifest.lock().unwrap();
-        let seq =
-            self.append_manifest(&mut manifest, ManifestRec::DeleteTree { seq: 0, id: *id })?;
+        let seq = self.append_manifest(&mut manifest, ManifestRec::DeleteTree { seq: 0, id })?;
 
         {
             let mut open = self.open_trees.lock().unwrap();
             self.catalog
                 .write()
                 .unwrap()
-                .replay_record(&ManifestRec::DeleteTree { seq, id: *id });
-            open.remove(id);
+                .replay_record(&ManifestRec::DeleteTree { seq, id });
+            open.remove(&id);
         }
         drop(manifest);
 
@@ -602,7 +600,7 @@ impl<S: PageStorage + Send + Sync + 'static> Database<S> {
     // Internal helpers
     // -----------------------------------------------------------------
 
-    fn alloc_tree_id(&self, name: &str) -> TreeId {
+    fn alloc_tree_id(name: &str) -> TreeId {
         use std::hash::{Hash, Hasher};
         use std::time::{SystemTime, UNIX_EPOCH};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -767,7 +765,7 @@ where
         let (mut catalog, last_seq) = replay_manifest(&mut reader)?;
 
         // Reconcile catalog with metadata pages (source of truth after crash).
-        for (id, meta) in catalog.metas.iter_mut() {
+        for (id, meta) in &mut catalog.metas {
             match MetadataManager::read_active_meta(storage.as_ref(), meta.meta_a, meta.meta_b) {
                 Ok(page) => {
                     meta.root_id = page.root_node_id;
@@ -866,22 +864,21 @@ fn recover_page_allocator<S: PageStorage + Send + Sync + 'static>(
         None
     };
 
-    let (high_water, freelist) = match snapshot {
-        Some(restored) => restored,
-        None => {
-            let high_water = file_pages.max(first_allocatable);
-            let freelist = rebuild_freelist(
-                node_storage,
-                catalog,
-                unreadable_meta,
-                first_allocatable,
-                high_water,
-            )
-            .map_err(|reason| {
-                DatabaseError::Corruption(format!("rebuilding the freelist: {reason}"))
-            })?;
-            (high_water, freelist)
-        }
+    let (high_water, freelist) = if let Some(restored) = snapshot {
+        restored
+    } else {
+        let high_water = file_pages.max(first_allocatable);
+        let freelist = rebuild_freelist(
+            node_storage,
+            catalog,
+            unreadable_meta,
+            first_allocatable,
+            high_water,
+        )
+        .map_err(|reason| {
+            DatabaseError::Corruption(format!("rebuilding the freelist: {reason}"))
+        })?;
+        (high_water, freelist)
     };
 
     if snapshot_path.exists() {
@@ -1015,7 +1012,7 @@ impl PageBitmap {
         Self {
             base,
             end,
-            words: vec![0; len.div_ceil(64) as usize],
+            words: vec![0; usize::try_from(len.div_ceil(64)).expect("page range fits in memory")],
         }
     }
 
@@ -1084,11 +1081,11 @@ fn metadata_error(e: crate::storage::metadata_manager::MetadataError) -> Databas
     }
 }
 
-fn seq_of(rec: &ManifestRec) -> u64 {
+const fn seq_of(rec: &ManifestRec) -> u64 {
     match rec {
-        ManifestRec::CreateTree { seq, .. } => *seq,
-        ManifestRec::RenameTree { seq, .. } => *seq,
-        ManifestRec::DeleteTree { seq, .. } => *seq,
+        ManifestRec::CreateTree { seq, .. }
+        | ManifestRec::RenameTree { seq, .. }
+        | ManifestRec::DeleteTree { seq, .. } => *seq,
     }
 }
 

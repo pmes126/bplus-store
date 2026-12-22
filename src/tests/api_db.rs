@@ -1,4 +1,4 @@
-//! Tests for the public embedded API: Db, Tree<K,V>, WriteTxn, RangeIter.
+//! Tests for the public embedded API: Db, Tree<K,V>, `WriteTxn`, `RangeIter`.
 
 use crate::api::{ApiError, Db};
 use crate::database::manifest::reader::ManifestReader;
@@ -230,7 +230,7 @@ fn concurrent_creates_of_one_name_admit_one() {
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|h| h.join().unwrap() as usize)
+            .map(|h| usize::from(h.join().unwrap()))
             .sum();
         assert_eq!(created, 1, "{name}");
     }
@@ -416,7 +416,7 @@ fn a_codec_error_reaches_the_caller_intact() {
         }
         fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
             match bytes.first() {
-                Some(1) => Ok(Record(bytes.to_vec())),
+                Some(1) => Ok(Self(bytes.to_vec())),
                 Some(&v) => Err(DecodeError::new(BadVersion(v))),
                 None => Err(DecodeError::new("empty record")),
             }
@@ -691,7 +691,7 @@ fn delete_long_keys_scattered() {
     // (200- and 400-byte keys: the merge size check left out the separator).
     let n = 4000u32;
     let order: Vec<u32> = (0..n)
-        .map(|s| (s as u64 * 7919 % n as u64) as u32)
+        .map(|s| (u64::from(s) * 7919 % u64::from(n)) as u32)
         .collect();
     for key_len in [16, 64, 100, 200, 400, 1000] {
         delete_all_and_check(key_len, n, &order, 100);
@@ -2065,16 +2065,17 @@ fn crash_and_damage_root(dir: &std::path::Path, fill: u8) -> u64 {
         db.skip_snapshot_on_drop();
         db.committed_root("t")
     };
-    let file = std::fs::OpenOptions::new()
+    let data_file = std::fs::OpenOptions::new()
         .write(true)
         .open(dir.join("data.db"))
         .unwrap();
-    file.write_all_at(
-        &[fill; crate::layout::PAGE_SIZE],
-        root * crate::layout::PAGE_SIZE as u64,
-    )
-    .unwrap();
-    file.sync_all().unwrap();
+    data_file
+        .write_all_at(
+            &[fill; crate::layout::PAGE_SIZE],
+            root * crate::layout::PAGE_SIZE as u64,
+        )
+        .unwrap();
+    data_file.sync_all().unwrap();
     root
 }
 
@@ -2385,6 +2386,8 @@ fn concurrent_writers_with_their_own_handles_lose_nothing() {
     let dir = TempDir::new().unwrap();
     let db = std::sync::Arc::new(Db::open(dir.path()).unwrap());
     db.create_tree::<u64, String>("t", 64).unwrap();
+    // Collected so every thread starts before the first join.
+    #[allow(clippy::needless_collect)]
     let writers: Vec<_> = (0..4u64)
         .map(|w| {
             let db = std::sync::Arc::clone(&db);
@@ -2434,8 +2437,8 @@ fn a_dropped_trees_handle_cannot_damage_another_tree() {
 
         // A surviving handle to the dropped tree must be refused, not write
         // its metadata into pages that now belong to `victim`.
-        assert!(is_dropped(doomed.put(&9999, &"stale".to_string())));
-        assert!(is_dropped(doomed.get(&0)));
+        assert!(is_dropped(&doomed.put(&9999, &"stale".to_string())));
+        assert!(is_dropped(&doomed.get(&0)));
 
         for i in 0..300u64 {
             assert_eq!(
@@ -2456,7 +2459,7 @@ fn a_dropped_trees_handle_cannot_damage_another_tree() {
     assert_eq!(all.len(), 300, "victim intact after reopen");
 }
 
-fn is_dropped<T: std::fmt::Debug>(r: Result<T, crate::api::ApiError>) -> bool {
+fn is_dropped<T: std::fmt::Debug>(r: &Result<T, crate::api::ApiError>) -> bool {
     matches!(r, Err(crate::api::ApiError::TreeDropped))
 }
 
@@ -2473,14 +2476,14 @@ fn every_operation_on_a_dropped_tree_fails() {
     db.drop_tree("t").unwrap();
 
     for handle in [&tree, &other] {
-        assert!(is_dropped(handle.put(&3, &"three".to_string())));
-        assert!(is_dropped(handle.delete(&1)));
-        assert!(is_dropped(handle.get(&1)));
-        assert!(is_dropped(handle.contains_key(&1)));
-        assert!(is_dropped(handle.range(&0, &10).map(|_| ())));
-        assert!(is_dropped(handle.range_from(&0).map(|_| ())));
+        assert!(is_dropped(&handle.put(&3, &"three".to_string())));
+        assert!(is_dropped(&handle.delete(&1)));
+        assert!(is_dropped(&handle.get(&1)));
+        assert!(is_dropped(&handle.contains_key(&1)));
+        assert!(is_dropped(&handle.range(&0, &10).map(|_| ())));
+        assert!(is_dropped(&handle.range_from(&0).map(|_| ())));
     }
-    assert!(is_dropped(staged.commit()));
+    assert!(is_dropped(&staged.commit()));
     assert!(
         db.open_tree::<u64, String>("t").is_err(),
         "the name is gone"
@@ -2529,7 +2532,7 @@ fn a_tree_recreated_under_a_dropped_name_is_independent() {
     let new = db.create_tree::<u64, String>("t", 64).unwrap();
     assert_eq!(new.get(&1).unwrap(), None, "the new tree starts empty");
     new.put(&2, &"new".to_string()).unwrap();
-    assert!(is_dropped(old.get(&2)), "the old handle stays dropped");
+    assert!(is_dropped(&old.get(&2)), "the old handle stays dropped");
     assert_eq!(
         db.open_tree::<u64, String>("t")
             .unwrap()
@@ -2590,20 +2593,17 @@ fn failed_flush_after_publish_is_reported_and_frees_no_live_page() {
 
     // The published root is live; it must not be queued for reuse.
     let root = tree.get_root_id();
-    let queued: Vec<u64> = tree
+    let queued = tree
         .epoch_mgr()
         .get_deferred_pages()
         .into_values()
         .flatten()
-        .collect();
-    assert!(
-        !queued.contains(&root),
-        "published root {root} is queued for reclamation"
-    );
+        .any(|page| page == root);
+    assert!(!queued, "published root {root} is queued for reclamation");
     db.skip_snapshot_on_drop();
 }
 
-fn is_poisoned<T>(r: Result<T, crate::api::ApiError>) -> bool {
+fn is_poisoned<T>(r: &Result<T, crate::api::ApiError>) -> bool {
     matches!(r, Err(crate::api::ApiError::Poisoned(_)))
 }
 
@@ -2629,18 +2629,18 @@ fn failed_fsync_poisons_every_handle_and_reopen_recovers() {
 
         // Every operation on every handle now fails, reads included: they
         // would show state that may not be on disk.
-        assert!(is_poisoned(a.get(&1)));
-        assert!(is_poisoned(a.put(&1, &v)));
-        assert!(is_poisoned(b.get(&1)));
-        assert!(is_poisoned(b.delete(&1)));
-        assert!(is_poisoned(b.range(&0, &10).map(|_| ())));
+        assert!(is_poisoned(&a.get(&1)));
+        assert!(is_poisoned(&a.put(&1, &v)));
+        assert!(is_poisoned(&b.get(&1)));
+        assert!(is_poisoned(&b.delete(&1)));
+        assert!(is_poisoned(&b.range(&0, &10).map(|_| ())));
         let mut txn = b.txn();
         txn.insert(&5000, &v);
-        assert!(is_poisoned(txn.commit()));
-        assert!(is_poisoned(db.open_tree::<u64, String>("a")));
-        assert!(is_poisoned(db.create_tree::<u64, String>("c", 64)));
-        assert!(is_poisoned(db.drop_tree("b")));
-        assert!(is_poisoned(db.rename_tree("b", "d")));
+        assert!(is_poisoned(&txn.commit()));
+        assert!(is_poisoned(&db.open_tree::<u64, String>("a")));
+        assert!(is_poisoned(&db.create_tree::<u64, String>("c", 64)));
+        assert!(is_poisoned(&db.drop_tree("b")));
+        assert!(is_poisoned(&db.rename_tree("b", "d")));
         assert!(matches!(db.close(), Err(crate::api::ApiError::InUse)));
     }
     assert!(
@@ -2693,11 +2693,11 @@ fn failed_manifest_fsync_poisons_the_database() {
                 matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("writing the manifest")),
                 "{name}: {err:?}"
             );
-            assert!(is_poisoned(a.get(&1)), "{name}");
-            assert!(is_poisoned(a.put(&1000, &v)), "{name}");
-            assert!(is_poisoned(db.open_tree::<u64, String>("a")), "{name}");
+            assert!(is_poisoned(&a.get(&1)), "{name}");
+            assert!(is_poisoned(&a.put(&1000, &v)), "{name}");
+            assert!(is_poisoned(&db.open_tree::<u64, String>("a")), "{name}");
             drop(a);
-            assert!(is_poisoned(db.close()), "{name}");
+            assert!(is_poisoned(&db.close()), "{name}");
         }
         assert!(!dir.path().join("freelist.snapshot").exists(), "{name}");
 
@@ -2727,7 +2727,7 @@ fn create_tree_flushes_its_pages_before_the_manifest_record() {
             matches!(&err, crate::api::ApiError::Poisoned(c) if c.contains("flushing a new tree's pages")),
             "{err:?}"
         );
-        assert!(is_poisoned(db.close()));
+        assert!(is_poisoned(&db.close()));
     }
     // The record was never written.
     let db = Db::open(dir.path()).unwrap();
@@ -2763,11 +2763,11 @@ fn client_poison_stops_handles_on_other_threads() {
         db.poison("operator abort");
         let acknowledged = writer.join().unwrap();
         assert!(acknowledged > 0);
-        assert!(is_poisoned(db.open_tree::<u64, String>("t")));
+        assert!(is_poisoned(&db.open_tree::<u64, String>("t")));
 
         // The writer's handle is gone, so `db` is the last one: it closes
         // without the snapshot.
-        assert!(is_poisoned(db.close()));
+        assert!(is_poisoned(&db.close()));
         assert!(!dir.path().join("freelist.snapshot").exists());
 
         let db = Db::open(dir.path()).unwrap();
@@ -2786,12 +2786,12 @@ fn close_after_a_poison_writes_no_snapshot() {
     let tree = db.create_tree::<u64, String>("t", 64).unwrap();
     tree.put(&1, &"v".to_string()).unwrap();
     db.inject_flush_failure();
-    assert!(is_poisoned(tree.put(&2, &"v".to_string())));
+    assert!(is_poisoned(&tree.put(&2, &"v".to_string())));
     drop(tree);
 
     // The last handle: it closes, but must not persist a freelist that may
     // list pages the durable root still uses.
-    assert!(is_poisoned(db.close()));
+    assert!(is_poisoned(&db.close()));
     assert!(!dir.path().join("freelist.snapshot").exists());
 
     let db = Db::open(dir.path()).unwrap();
@@ -2994,7 +2994,7 @@ fn clean_close_accounts_for_every_page() {
             t.put(&k, &format!("v{k}")).unwrap();
         }
         for k in (0..3_000u64).step_by(7) {
-            t.put(&k, &format!("{:>100}", k)).unwrap();
+            t.put(&k, &format!("{k:>100}")).unwrap();
         }
         assert!(t.height() >= 5, "height {}", t.height());
     }
@@ -3058,7 +3058,7 @@ fn clean_close_accounts_for_every_page() {
                         loop {
                             match t.put(&k, &format!("c{k}")) {
                                 Ok(()) => break,
-                                Err(crate::api::ApiError::TxnAborted) => continue,
+                                Err(crate::api::ApiError::TxnAborted) => {} // retry
                                 Err(e) => panic!("{e}"),
                             }
                         }
@@ -3188,7 +3188,7 @@ fn drop_tree_with_unreadable_metadata_is_refused() {
     let db = Db::open(dir.path()).unwrap();
     match db.drop_tree("a") {
         Err(ApiError::Corruption(msg)) => {
-            assert!(msg.contains("unreadable metadata"), "{msg}")
+            assert!(msg.contains("unreadable metadata"), "{msg}");
         }
         other => panic!("expected the drop to be refused, got {other:?}"),
     }

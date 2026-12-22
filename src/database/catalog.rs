@@ -1,4 +1,7 @@
-use crate::database::manifest::{ManifestRec, ManifestRec::*};
+use crate::database::manifest::{
+    ManifestRec,
+    ManifestRec::{CreateTree, DeleteTree, RenameTree},
+};
 use crate::keyfmt::KeyFormat;
 use crate::tree_spec::{KeyEncodingId, TreeId};
 
@@ -12,7 +15,7 @@ pub struct TreeMeta {
     pub name: String,
     /// Comparator / byte ordering (e.g. big-endian u64, big-endian i64, UTF-8).
     pub key_encoding: KeyEncodingId,
-    /// On-page key layout (e.g. Raw, PrefixRestarts).
+    /// On-page key layout (e.g. Raw, `PrefixRestarts`).
     pub keyfmt_id: KeyFormat,
     /// Page ID of metadata slot A.
     pub meta_a: u64,
@@ -97,7 +100,7 @@ impl Catalog {
             RenameTree { seq, id, new_name } => {
                 if let Some(m) = self.metas.get_mut(id) {
                     self.by_name.remove(&m.name);
-                    m.name = new_name.clone();
+                    m.name.clone_from(new_name);
                     self.by_name.insert(new_name.clone(), *id);
                     m.last_seq = *seq;
                     self.next_seq = self.next_seq.max(seq + 1);

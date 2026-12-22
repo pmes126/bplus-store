@@ -15,8 +15,7 @@ enum WriteOp<K, V> {
 impl<K: AsRef<[u8]>, V> WriteOp<K, V> {
     fn key(&self) -> &[u8] {
         match self {
-            WriteOp::Insert(k, _) => k.as_ref(),
-            WriteOp::Delete(k) => k.as_ref(),
+            Self::Insert(k, _) | Self::Delete(k) => k.as_ref(),
         }
     }
 }
@@ -153,7 +152,7 @@ impl WriteTransaction {
                 // the staged pages are discarded as after a lost race.
                 Err(CommitError::Injected) => {
                     tree.epoch_mgr()
-                        .add_reclaim_candidates(0, staged_nodes.drain(..));
+                        .add_reclaim_candidates(0, std::mem::take(&mut staged_nodes));
                     return Err(TreeError::Commit(CommitError::Injected));
                 }
                 // Not a lost race: the root may already be published (NotDurable),
@@ -167,19 +166,20 @@ impl WriteTransaction {
                 // comes after the retire, so these pages are freed now, not at the
                 // next commit, if no reader is pinned.
                 let epoch_mgr = tree.epoch_mgr();
-                epoch_mgr
-                    .add_reclaim_candidates(epoch_mgr.current(), reclaimed_nodes_local.drain(..));
+                epoch_mgr.add_reclaim_candidates(
+                    epoch_mgr.current(),
+                    std::mem::take(&mut reclaimed_nodes_local),
+                );
                 tree.reclaim_deferred()?;
                 self.changes.clear();
                 return Ok(TxnStatus::Committed { deleted });
-            } else {
-                // CAS conflict: discard speculative nodes, then retry on the new base.
-                // These pages were never published so no reader can reference them since global
-                // epoch starts at 1;
-                // epoch 0 ensures they are freed on the next reclamation pass.
-                tree.epoch_mgr()
-                    .add_reclaim_candidates(0, staged_nodes.drain(..));
             }
+            // CAS conflict: discard speculative nodes, then retry on the new base.
+            // These pages were never published so no reader can reference them since global
+            // epoch starts at 1;
+            // epoch 0 ensures they are freed on the next reclamation pass.
+            tree.epoch_mgr()
+                .add_reclaim_candidates(0, std::mem::take(&mut staged_nodes));
         }
         Ok(TxnStatus::Aborted)
     }

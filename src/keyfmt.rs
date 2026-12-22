@@ -57,7 +57,7 @@ pub trait KeyBlockFormat: Send + Sync + 'static {
     fn split_into(&self, block: &[u8], idx: usize, left_out: &mut Vec<u8>, right_out: &mut Vec<u8>);
 }
 
-/// Runtime-configurable enum (handy for TreeConfig);
+/// Runtime-configurable enum (handy for `TreeConfig`);
 #[repr(u8)]
 #[derive(Debug, Clone, Copy)]
 pub enum KeyFormat {
@@ -68,13 +68,13 @@ pub enum KeyFormat {
 impl KeyFormat {
     pub fn as_dyn(&self) -> &dyn KeyBlockFormat {
         match self {
-            KeyFormat::Raw(f) => f,
+            Self::Raw(f) => f,
         }
     }
-    pub fn id(&self) -> u8 {
+    pub fn id(self) -> u8 {
         self.as_dyn().format_id()
     }
-    pub fn from_id(id: u8) -> Option<Self> {
+    pub const fn from_id(id: u8) -> Option<Self> {
         match id {
             0 => Some(Self::Raw(raw::RawFormat)),
             // 1 => PrefixRestarts (unimplemented)

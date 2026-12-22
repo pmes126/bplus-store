@@ -1,4 +1,4 @@
-//! [ u16_le klen | k bytes ] repeated
+//! [ `u16_le` klen | k bytes ] repeated
 
 use smallvec::SmallVec;
 
@@ -28,7 +28,7 @@ fn build_offset_table(block: &[u8]) -> OffsetTable {
         if off + need > block.len() {
             break;
         }
-        offsets.push(off as u16);
+        offsets.push(u16::try_from(off).expect("key block offsets fit in a page"));
         off += need;
     }
     offsets
@@ -91,7 +91,7 @@ impl KeyBlockFormat for RawFormat {
         let mut lo = 0usize;
         let mut hi = offsets.len();
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = usize::midpoint(lo, hi);
             let k = key_at_offset(block, offsets[mid] as usize);
             match k.cmp(needle) {
                 core::cmp::Ordering::Less => lo = mid + 1,
@@ -113,7 +113,11 @@ impl KeyBlockFormat for RawFormat {
         let n = Self.count(block);
         let start = Self::entry_start(block, idx.min(n)); // append if idx == n
         let mut bytes = Vec::with_capacity(2 + new_key.len());
-        bytes.extend_from_slice(&(new_key.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(
+            &u16::try_from(new_key.len())
+                .expect("keys are at most MAX_KEY_LEN")
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(new_key);
         (start..start, bytes) // Δk = bytes.len()
     }
@@ -139,7 +143,11 @@ impl KeyBlockFormat for RawFormat {
     ) -> (std::ops::Range<usize>, Vec<u8>) {
         let r = self.entry_range(block, idx);
         let mut bytes = Vec::with_capacity(2 + new_key.len());
-        bytes.extend_from_slice(&(new_key.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(
+            &u16::try_from(new_key.len())
+                .expect("keys are at most MAX_KEY_LEN")
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(new_key);
         (r, bytes)
     }

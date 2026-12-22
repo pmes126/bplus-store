@@ -1,15 +1,19 @@
-//! page::internal — slotted internal page with pluggable key-block format.
+//! `page::internal` — slotted internal page with pluggable key-block format.
 //!
-//! Layout (in a PAGE_SIZE buffer):
+//! Layout (in a `PAGE_SIZE` buffer):
 //! [ header ][ KEY BLOCK ][ CHILDREN ARRAY ][ free ... ]
+
+// Offsets and lengths are stored as u16: every value is bounded by the
+// 4 KB page (PAGE_SIZE is pinned by a compile-time assertion).
+#![allow(clippy::cast_possible_truncation)]
 //             ^ keys_end      ^ children_end
-//!             keys_end = HEADER + key_block_len
-//!             children_end = keys_end + (key_count + 1) * CHILD_ID_SIZE
+//!             `keys_end` = HEADER + `key_block_len`
+//!             `children_end` = `keys_end` + (`key_count` + 1) * `CHILD_ID_SIZE`
 //!
 //! Invariants:
-//! - keys_end <= children_start
-//! - children_end <= BUFFER_SIZE (offsets are relative to the buffer after the header)
-//! - key_count == number of slots
+//! - `keys_end` <= `children_start`
+//! - `children_end` <= `BUFFER_SIZE` (offsets are relative to the buffer after the header)
+//! - `key_count` == number of slots
 
 use crate::bplustree::node::NodeId;
 use crate::keyfmt::KeyBlockFormat; // use the trait and resolve by id
@@ -61,6 +65,8 @@ const fn fits(keys_end: usize, children: usize) -> bool {
 }
 pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<Header>();
 pub(crate) const BUFFER_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
+/// Offset of the key block in `buf` (which starts after the header).
+const KEYS_START: usize = 0;
 const _: () = assert!(std::mem::offset_of!(Header, checksum) == crate::page::PAGE_CHECKSUM_OFFSET);
 const _: () = assert!(HEADER_SIZE == 12);
 
@@ -74,7 +80,7 @@ pub struct InternalPage {
 
 impl InternalPage {
     pub fn new(keyfmt_id: KeyFormat) -> Self {
-        InternalPage {
+        Self {
             header: Header {
                 kind: INTERNAL_NODE_TAG,
                 keyfmt_id: keyfmt_id.id(),
@@ -89,8 +95,8 @@ impl InternalPage {
 
     #[inline]
     pub fn from_bytes(buf: &[u8; PAGE_SIZE]) -> Result<&Self, PageError> {
-        InternalPage::ref_from(buf).ok_or(PageError::FromBytesError {
-            msg: "Failed to convert bytes to LeafPage".to_string(),
+        Self::ref_from(buf).ok_or_else(|| PageError::FromBytesError {
+            msg: "Failed to convert bytes to InternalPage".to_string(),
         })
     }
 
@@ -104,57 +110,52 @@ impl InternalPage {
     // --- header accessors ---
 
     #[inline]
-    pub fn key_count(&self) -> u16 {
+    pub const fn key_count(&self) -> u16 {
         self.header.key_count
     }
 
     #[inline]
-    pub fn keyfmt_id(&self) -> u8 {
+    pub const fn keyfmt_id(&self) -> u8 {
         self.header.keyfmt_id
     }
 
     #[inline]
-    fn set_key_count(&mut self, n: u16) {
+    const fn set_key_count(&mut self, n: u16) {
         self.header.key_count = n;
     }
 
     #[inline]
-    fn key_block_len(&self) -> u16 {
+    const fn key_block_len(&self) -> u16 {
         self.header.key_block_len
     }
 
     #[inline]
-    fn set_key_block_len(&mut self, n: u16) {
+    const fn set_key_block_len(&mut self, n: u16) {
         self.header.key_block_len = n;
     }
 
     #[inline]
-    fn keys_start(&self) -> usize {
-        0
-    } // <-- buf already excludes the header
-
-    #[inline]
-    fn keys_end(&self) -> usize {
+    const fn keys_end(&self) -> usize {
         self.key_block_len() as usize
     }
 
     #[inline]
-    fn children_base(&self) -> usize {
+    const fn children_base(&self) -> usize {
         self.keys_end()
     }
 
     #[inline]
-    fn children_len(&self) -> usize {
+    const fn children_len(&self) -> usize {
         (self.key_count() as usize + 1) * CHILD_ID_SIZE
     }
 
     #[inline]
-    fn children_end(&self) -> usize {
+    const fn children_end(&self) -> usize {
         self.children_base() + self.children_len()
     }
 
     /// Returns the number of bytes consumed by keys and child pointers (excludes header).
-    pub fn used_bytes(&self) -> usize {
+    pub const fn used_bytes(&self) -> usize {
         self.key_block_len() as usize + self.children_len()
     }
 
@@ -162,7 +163,7 @@ impl InternalPage {
 
     #[inline]
     fn key_block(&self) -> &[u8] {
-        &self.buf[self.keys_start()..self.keys_end()]
+        &self.buf[KEYS_START..self.keys_end()]
     }
 
     // Resolve runtime key format
@@ -174,7 +175,7 @@ impl InternalPage {
     // Return the keyfmt_id of this page's header as a u8, for use in the manifest and page header.
 
     // Lightweight view for calling the format
-    fn key_run<'s>(&'s self) -> PageKeyRun<'s> {
+    fn key_run(&self) -> PageKeyRun<'_> {
         PageKeyRun {
             body: self.key_block(),
             fmt: self.key_fmt(),
@@ -195,7 +196,7 @@ impl InternalPage {
 
     // -------- slot access --------
     // -------- insert (encoded key & child) --------
-    /// Insert a separator key at index `idx` (0..=key_count), shifting existing keys/children to
+    /// Insert a separator key at index `idx` (`0..=key_count`), shifting existing keys/children to
     /// the right. The new child pointer is written at `idx+1`.
     pub fn insert_separator(
         &mut self,
@@ -222,7 +223,7 @@ impl InternalPage {
         Ok(())
     }
 
-    /// Insert a new key at index `idx` (0..=key_count), shifting existing keys to the right.
+    /// Insert a new key at index `idx` (`0..=key_count`), shifting existing keys to the right.
     pub fn insert_key_at(&mut self, idx: usize, key: &[u8]) -> Result<(), PageError> {
         let count = self.key_count() as usize;
         if idx > count {
@@ -264,7 +265,7 @@ impl InternalPage {
         pos: usize,
         key: &[u8],
         right_child: u64,
-    ) -> Result<(InternalPage, InternalPage, Vec<u8>), PageError> {
+    ) -> Result<(Self, Self, Vec<u8>), PageError> {
         let count = self.key_count() as usize;
         if pos > count {
             return Err(PageError::IndexOutOfBounds {});
@@ -300,12 +301,13 @@ impl InternalPage {
         }
         let mid = mid.clamp(1, n - 2);
 
-        let keyfmt = KeyFormat::from_id(self.keyfmt_id()).ok_or(PageError::CorruptedData {
-            msg: format!("unknown key format id {}", self.keyfmt_id()),
-        })?;
+        let keyfmt =
+            KeyFormat::from_id(self.keyfmt_id()).ok_or_else(|| PageError::CorruptedData {
+                msg: format!("unknown key format id {}", self.keyfmt_id()),
+            })?;
         // A half: its leftmost child, then each key with its right child.
-        let build = |keys_range: std::ops::Range<usize>| -> Result<InternalPage, PageError> {
-            let mut page = InternalPage::new(keyfmt);
+        let build = |keys_range: std::ops::Range<usize>| -> Result<Self, PageError> {
+            let mut page = Self::new(keyfmt);
             page.write_leftmost_child(children[keys_range.start])?;
             for i in keys_range {
                 page.append(&keys[i], children[i + 1])?;
@@ -384,7 +386,7 @@ impl InternalPage {
     /// the first `tail_len` bytes of the child array with it, and records the
     /// new length.
     fn splice_keys(&mut self, range: std::ops::Range<usize>, repl: &[u8], tail_len: usize) {
-        let (start, len) = (self.keys_start(), self.key_block_len() as usize);
+        let (start, len) = (KEYS_START, self.key_block_len() as usize);
         let new_len =
             crate::page::splice_key_block(&mut self.buf, start, len, tail_len, range, repl);
         self.set_key_block_len(new_len as u16);
@@ -400,17 +402,15 @@ impl InternalPage {
     /// Insert a new separator key (encoded bytes) and child pointer, finding the correct slot.
     #[cfg(test)]
     pub fn insert_encoded(&mut self, key: &[u8], child: u64) -> Result<(), PageError> {
-        let idx = match self.find_slot(key, &mut ScratchBuf::new()) {
-            Ok(i) => i,  // key exists; insert after it
-            Err(i) => i, // key not found; insert at i
-        };
+        // Found or not, insert at the returned position.
+        let (Ok(idx) | Err(idx)) = self.find_slot(key, &mut ScratchBuf::new());
         self.insert_separator(idx, key, child)
     }
 
     // -------- child pointer array manipulation --------
 
     #[inline]
-    /// Read the child pointer at index `idx` (0..=key_count).
+    /// Read the child pointer at index `idx` (`0..=key_count`).
     pub fn read_child_at(&self, idx: usize) -> Result<u64, PageError> {
         let offset = self.children_base() + idx * CHILD_ID_SIZE;
         if offset + CHILD_ID_SIZE > BUFFER_SIZE {
@@ -419,7 +419,7 @@ impl InternalPage {
         Ok(read_u64_le(&self.buf[offset..offset + CHILD_ID_SIZE]))
     }
 
-    /// Write the child pointer at index `idx` (0..=key_count).
+    /// Write the child pointer at index `idx` (`0..=key_count`).
     #[inline]
     pub fn write_child_at(&mut self, idx: usize, child: u64) -> Result<(), PageError> {
         let offset = self.children_base() + idx * CHILD_ID_SIZE;
@@ -497,7 +497,7 @@ impl InternalPage {
     pub fn split_off_into(
         &mut self,
         split_idx: usize,
-        right: &mut InternalPage,
+        right: &mut Self,
     ) -> Result<Vec<u8>, PageError> {
         let key_count = self.key_count() as usize;
         if split_idx == 0 || split_idx >= key_count {
@@ -513,7 +513,7 @@ impl InternalPage {
 
         // 2) Before key_count changes, copy the children that move right.
         let mut moved_cldrn = Vec::with_capacity(key_count + 1 - split_idx);
-        for i in split_idx..key_count + 1 {
+        for i in split_idx..=key_count {
             moved_cldrn.push(self.read_child_at(i)?);
         }
 
@@ -526,7 +526,7 @@ impl InternalPage {
 
         // 4) Init the right page with the right key-block
         {
-            let ks_r = right.keys_start();
+            let ks_r = KEYS_START;
             right.buf[ks_r..ks_r + right_kb.len()].copy_from_slice(&right_kb);
             right.set_key_block_len(right_kb.len() as u16);
             right.set_key_count((key_count - split_idx) as u16);
@@ -550,7 +550,7 @@ impl InternalPage {
 
 impl Default for InternalPage {
     fn default() -> Self {
-        InternalPage::new(KeyFormat::Raw(raw::RawFormat)) // Default key format id is Raw
+        Self::new(KeyFormat::Raw(raw::RawFormat)) // Default key format id is Raw
     }
 }
 
@@ -560,7 +560,7 @@ struct PageKeyRun<'a> {
     fmt: &'a dyn KeyBlockFormat,
 }
 
-impl<'a> PageKeyRun<'a> {
+impl PageKeyRun<'_> {
     fn seek(&self, needle: &[u8], scratch: &mut ScratchBuf) -> Result<usize, usize> {
         self.fmt.seek(self.body, needle, scratch)
     }
@@ -592,7 +592,7 @@ impl fmt::Debug for InternalPage {
         let sample = key_count;
         for i in 0..sample {
             let k = fmt_impl.decode_at(self.key_block(), i, &mut scratch);
-            previews.push(k.iter().map(|b| format!("{:02x}", b)).collect());
+            previews.push(crate::page::hex(k));
         }
         dbg.field("keys_preview(hex)", &previews);
         // children previews
@@ -600,7 +600,7 @@ impl fmt::Debug for InternalPage {
         let sample = (key_count + 1).min(10);
         for i in 0..sample {
             let k = self.read_child_at(i);
-            previews.push(k.iter().map(|b| format!("{}", b)).collect());
+            previews.push(k.map(|c| c.to_string()).unwrap_or_default());
         }
         dbg.field("children_preview", &previews);
 
@@ -611,6 +611,7 @@ impl fmt::Debug for InternalPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// The reserved checksum field stays 0 while the page fills up.
     #[test]
@@ -868,19 +869,17 @@ mod tests {
     fn test_internal_page_multiples() {
         let mut page = InternalPage::new(KeyFormat::Raw(raw::RawFormat));
         let mut keys: Vec<String> = Vec::new();
-        let mut children: Vec<u64> = Vec::new();
         let iterations = 10;
         let scratch = &mut ScratchBuf::new();
 
         page.write_leftmost_child(0).unwrap(); // first child
 
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             keys.push(key.clone());
-            children.push(i as u64 + 1);
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
                     .is_ok()
@@ -909,9 +908,9 @@ mod tests {
 
         page.write_leftmost_child(0).unwrap(); // first child
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
@@ -940,9 +939,9 @@ mod tests {
 
         page.write_leftmost_child(0).unwrap(); // first child
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
@@ -955,7 +954,7 @@ mod tests {
         }
 
         for i in 0..iterations {
-            let new_key = format!("new_key{}", i);
+            let new_key = format!("new_key{i}");
             assert!(page.replace_key_at(i, new_key.as_bytes()).is_ok());
             let retrieved_key = page.get_key_at(i, scratch).unwrap();
             assert_eq!(retrieved_key, new_key.as_bytes());
@@ -970,9 +969,9 @@ mod tests {
 
         page.write_leftmost_child(0).unwrap(); // first child
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
@@ -985,9 +984,9 @@ mod tests {
         }
 
         for i in (0..iterations).rev() {
-            let mut expected_key = format!("key{}", i);
+            let mut expected_key = format!("key{i}");
             for _j in 0..i {
-                expected_key.push_str(&format!("key{}", i));
+                write!(expected_key, "key{i}").unwrap();
             }
             let popped_key = page.pop_last_key(scratch).unwrap();
             assert_eq!(popped_key, expected_key.as_bytes());
@@ -1004,17 +1003,15 @@ mod tests {
         let scratch = &mut ScratchBuf::new();
         let iterations = 10;
         let mut keys: Vec<String> = Vec::new();
-        let mut children: Vec<u64> = Vec::new();
 
         page.write_leftmost_child(0).unwrap(); // first child
 
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             keys.push(key.clone());
-            children.push(i as u64 + 1);
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
                     .is_ok()
@@ -1047,17 +1044,15 @@ mod tests {
         let scratch = &mut ScratchBuf::new();
         let iterations = 10;
         let mut keys: Vec<String> = Vec::new();
-        let mut children: Vec<u64> = Vec::new();
 
         page.write_leftmost_child(0).unwrap(); // first child
 
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             keys.push(key.clone());
-            children.push(i as u64 + 1);
             assert!(
                 page.insert_separator(i, key.as_bytes(), i as u64 + 1)
                     .is_ok()
@@ -1099,9 +1094,9 @@ mod tests {
         page.write_leftmost_child(0).unwrap(); // first child
 
         for i in 0..iterations {
-            let mut key = format!("key{}", i);
+            let mut key = format!("key{i}");
             for _j in 0..i {
-                key.push_str(&format!("key{}", i));
+                write!(key, "key{i}").unwrap();
             }
             keys.push(key.clone());
             children.push(i as u64 + 1);

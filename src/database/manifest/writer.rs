@@ -65,16 +65,16 @@ impl ManifestWriter {
 
     /// Makes every later [`fsync`](Self::fsync) fail; for testing only.
     #[cfg(any(test, feature = "testing"))]
-    pub fn inject_fsync_failure(&mut self) {
+    pub const fn inject_fsync_failure(&mut self) {
         self.fail_fsync = true;
     }
 }
 
 /// Sets the sequence number field on any [`ManifestRec`] variant.
-fn set_seq(rec: &mut ManifestRec, seq: u64) {
+const fn set_seq(rec: &mut ManifestRec, seq: u64) {
     match rec {
-        ManifestRec::CreateTree { seq: s, .. } => *s = seq,
-        ManifestRec::RenameTree { seq: s, .. } => *s = seq,
-        ManifestRec::DeleteTree { seq: s, .. } => *s = seq,
+        ManifestRec::CreateTree { seq: s, .. }
+        | ManifestRec::RenameTree { seq: s, .. }
+        | ManifestRec::DeleteTree { seq: s, .. } => *s = seq,
     }
 }

@@ -54,7 +54,7 @@ impl KeyCodec<i64> for BeU64 {
     /// XOR the sign bit so negative values sort before positives in byte order.
     fn encode_key(key: &i64, out: &mut [u8]) -> Result<usize, CodecError> {
         let size = std::mem::size_of::<i64>();
-        let t = (*key as u64) ^ 0x8000_0000_0000_0000u64;
+        let t = u64::from_ne_bytes(key.to_ne_bytes()) ^ 0x8000_0000_0000_0000u64;
         out[..size].copy_from_slice(&t.to_be_bytes());
         Ok(size)
     }
@@ -65,7 +65,9 @@ impl KeyCodec<i64> for BeU64 {
             buf.try_into()
                 .map_err(|e| CodecError::FromSliceError { source: e })?,
         );
-        Ok((u ^ 0x8000_0000_0000_0000u64) as i64)
+        Ok(i64::from_ne_bytes(
+            (u ^ 0x8000_0000_0000_0000u64).to_ne_bytes(),
+        ))
     }
 
     #[inline]
@@ -78,7 +80,7 @@ impl ValueCodec<i64> for BeU64 {
     /// XOR the sign bit so negative values sort before positives in byte order.
     fn encode_value(v: &i64, out: &mut [u8]) -> Result<usize, CodecError> {
         let size = std::mem::size_of::<i64>();
-        let t = (*v as u64) ^ 0x8000_0000_0000_0000u64;
+        let t = u64::from_ne_bytes(v.to_ne_bytes()) ^ 0x8000_0000_0000_0000u64;
         out[..size].copy_from_slice(&t.to_be_bytes());
         Ok(size)
     }
@@ -89,7 +91,9 @@ impl ValueCodec<i64> for BeU64 {
             buf.try_into()
                 .map_err(|e| CodecError::FromSliceError { source: e })?,
         );
-        Ok((u ^ 0x8000_0000_0000_0000u64) as i64)
+        Ok(i64::from_ne_bytes(
+            (u ^ 0x8000_0000_0000_0000u64).to_ne_bytes(),
+        ))
     }
 
     #[inline]
@@ -180,9 +184,12 @@ pub struct NoopNodeViewCodec;
 // Node<K,V>.
 impl NoopNodeViewCodec {
     pub fn decode(buf: &[u8; PAGE_SIZE]) -> Result<NodeView, CodecError> {
-        let node_type = buf.first().copied().ok_or(CodecError::DecodeFailure {
-            msg: "Buffer too small to read node type".to_string(),
-        })?;
+        let node_type = buf
+            .first()
+            .copied()
+            .ok_or_else(|| CodecError::DecodeFailure {
+                msg: "Buffer too small to read node type".to_string(),
+            })?;
         match node_type {
             LEAF_NODE_TAG => {
                 // Leaf node
@@ -226,7 +233,7 @@ mod tests {
 
     #[test]
     fn test_beu64_key_codec() {
-        let key: u64 = 1234567890123456789;
+        let key: u64 = 1_234_567_890_123_456_789;
         let mut buf = [0u8; 8];
         let encoded_size = BeU64::encode_key(&key, &mut buf).unwrap();
         assert_eq!(encoded_size, 8);
